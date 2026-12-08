@@ -1361,6 +1361,36 @@ bool grow(uint16_t*& p, int64_t& have, int64_t want) {   // `have`, `want`: 2-by
     return true;
 }
 constexpr int64_t kXSliceElems = 16ll << 20;   // 32 MiB of FP16 activations per slice (64 MiB as fp32)
+// STRATA_F16_SGEMM=1 (opt-in, any CUDA card): every Gemm::f16 call as cublasSgemm on FP32 copies of both operands.
+// For cards without tensor cores (GTX 16xx, TU116 / TU117): cuBLAS 13.2 runs its FP16-operand GEMMs there at
+// 0.4-0.7 TFLOPS in every output and compute mode, and cublasSgemm at 2.2-3.1 TFLOPS for the same shapes (GTX 1660 Ti,
+// Qwen4-35B-A3B's 12288x2048, 2048x4096, 1024x2048 and 2048x512 weights at 260-4096 tokens).  The copies are exact
+// (FP16 -> FP32) and the sums FP32 as in the FP16 call; only their order may differ.
+__global__ void f16_to_f32_sg_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __half2float(__ushort_as_half(in[i]));
+}
+void f16_to_f32_sg(const uint16_t* in, float* out, int64_t n, cudaStream_t st) {
+    if (n <= 0) return;
+    f16_to_f32_sg_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, out, n);
+}
+// Set once a GEMM found no VRAM for the copies: every later call would otherwise wait for the stream and retry the
+// allocation (thousands of expert GEMMs a prompt), so the route stays off for the rest of the run instead.
+std::atomic<bool> g_f16_sgemm_off{false};
+bool f16_sgemm_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_F16_SGEMM");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on && !g_f16_sgemm_off.load(std::memory_order_relaxed);
+}
+// Whether p points into the n 2-byte elements at b.  Gemm::bf16's FP16 tensor-core route (STRATA_BF16_TC=1, and Volta
+// by default) passes its converted operands to Gemm::f16 in tc_w_ / tc_x_, the buffers the FP32 route converts into:
+// grow() could free them and the conversion would overwrite them as it reads.
+bool points_into(const uint16_t* p, const uint16_t* b, int64_t n) {
+    const auto u = reinterpret_cast<uintptr_t>(p), lo = reinterpret_cast<uintptr_t>(b);
+    return b != nullptr && u >= lo && u < lo + (uintptr_t) n * 2;
+}
 
 #if defined(STRATA_EXPERIMENTAL_SM60)
 // ---- Pascal, opt-in (STRATA_DENSE_F32=1): the dense projections' FP16-operand GEMMs as cublasSgemm ----------------
@@ -1946,6 +1976,39 @@ void Gemm::f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, i
                       beta, stream_)) {
         STRATA_ABSORB_HIPBLAS_STICKY("hipBLASLt f16");
         return;
+    }
+#endif
+#if !defined(__HIPCC__)
+    // STRATA_F16_SGEMM=1 (f16_sgemm_on above); operands already in the conversion buffers keep the FP16 call (points_into)
+    if (f16_sgemm_on() && !points_into(W, tc_w_, tc_w_elems_) && !points_into(X, tc_x_, tc_x_elems_) &&
+        !points_into(W, tc_x_, tc_x_elems_) && !points_into(X, tc_w_, tc_w_elems_)) {
+        const int64_t n_sl = (T * K + kXSliceElems - 1) / kXSliceElems;
+        const int64_t x_rows = (T + n_sl - 1) / n_sl;
+        // grow() frees a buffer an earlier GEMM on this stream may still read
+        if (tc_w_elems_ < 2 * N * K || tc_x_elems_ < 2 * x_rows * K) cudaStreamSynchronize((cudaStream_t) stream_);
+        if (grow(tc_w_, tc_w_elems_, 2 * N * K) && grow(tc_x_, tc_x_elems_, 2 * x_rows * K)) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                std::fprintf(stderr, "prefill gemm: the FP16 GEMMs run as cublasSgemm on FP32 copies (STRATA_F16_SGEMM=1)\n");
+            float* const wf = reinterpret_cast<float*>(tc_w_);
+            float* const xf = reinterpret_cast<float*>(tc_x_);
+            f16_to_f32_sg(W, wf, N * K, (cudaStream_t) stream_);
+            for (int64_t t0 = 0; t0 < T; t0 += x_rows) {
+                const int64_t n = std::min<int64_t>(x_rows, T - t0);
+                f16_to_f32_sg(X + t0 * K, xf, n * K, (cudaStream_t) stream_);
+                ck(cublasSgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) n, (int) K, &alpha, wf, (int) K,
+                               xf, (int) K, &beta, Y + t0 * ldy, (int) ldy),
+                   "cublasSgemm (FP16 operands, STRATA_F16_SGEMM)");
+            }
+            return;
+        }
+        // No room for the copies: the route goes off for the rest of the run (g_f16_sgemm_off), said once, so a slow
+        // prompt is not a silent one; this and every later call take the FP16 call.
+        cudaGetLastError();
+        if (!g_f16_sgemm_off.exchange(true))
+            std::fprintf(stderr, "prefill gemm: STRATA_F16_SGEMM: no VRAM for the FP32 copies of a %lldx%lld GEMM; the "
+                                 "FP16 GEMMs run as cuBLAS FP16 calls (slower here) for the rest of this run\n",
+                         (long long) N, (long long) K);
     }
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)

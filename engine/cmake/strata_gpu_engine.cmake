@@ -1009,6 +1009,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(gemm_bf16_parity src/prefill/gemm_bf16_parity.cu)
     target_link_libraries(gemm_bf16_parity PRIVATE strata_prefill )
     add_test(NAME gemm_bf16_parity COMMAND gemm_bf16_parity)
+    # the BF16 products again with STRATA_F16_SGEMM=1: with STRATA_BF16_TC=1 they reach Gemm::f16 with operands that
+    # already sit in the FP32 route's own conversion buffers
+    add_test(NAME gemm_bf16_parity_f16_sgemm COMMAND gemm_bf16_parity)
+    set_tests_properties(gemm_bf16_parity_f16_sgemm PROPERTIES ENVIRONMENT "STRATA_BF16_TC=1;STRATA_F16_SGEMM=1")
+    # STRATA_F16_SGEMM=1: Gemm::f16 as cublasSgemm on FP32 copies, bitwise that call and within fp32 rounding of the
+    # FP16 one (GPU, synthetic, no model)
+    add_executable(gemm_f16_sgemm_parity src/prefill/gemm_f16_sgemm_parity.cu)
+    target_link_libraries(gemm_f16_sgemm_parity PRIVATE strata_prefill )
+    add_test(NAME gemm_f16_sgemm_parity COMMAND gemm_f16_sgemm_parity)
     # STRATA_DEQUANT_SIDE: Gemm::native with the dense dequant on a side stream (two scratches) against the serial form,
     # bitwise (GPU, synthetic, no model; 77 without a device)
     add_executable(gemm_dequant_side_parity src/prefill/gemm_dequant_side_parity.cu)
