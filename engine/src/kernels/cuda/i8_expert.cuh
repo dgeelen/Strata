@@ -1319,13 +1319,17 @@ size_t i8_sm(int tm, bool gg = false) {
     if (gg && i8_gg_type(T) && tm != 8) return tm <= 2 ? I8Smem<T, 2, true>::bytes : tm == 3 ? I8Smem<T, 3, true>::bytes : I8Smem<T, 4, true>::bytes;
     return tm == 8 ? I8BSmem<T>::bytes : tm <= 2 ? I8Smem<T, 2>::bytes : tm == 3 ? I8Smem<T, 3>::bytes : I8Smem<T, 4>::bytes;
 }
+// shared memory of the down instance of type dt alone (the gate/up type's is i8_smem_bytes' other half)
+size_t i8_down_smem_bytes(int dt, int tm, bool gg = false) {
+    return dt == 20 ? i8_sm<20>(tm, gg) : dt == 6 ? i8_sm<6>(tm, gg) : dt == 8 ? i8_sm<8>(tm, gg) : dt == 7 ? i8_sm<7>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : dt == 13 ? i8_sm<13>(tm, gg) :
+           dt == 10 ? i8_sm<10>(tm, gg) : dt == 11 ? i8_sm<11>(tm, gg) : dt == 14 ? i8_sm<14>(tm, gg) : dt == 16 ? i8_sm<16>(tm, gg) : dt == 17 ? i8_sm<17>(tm, gg) : dt == 18 ? i8_sm<18>(tm, gg) :
+           dt == 21 ? i8_sm<21>(tm, gg) : dt == 22 ? i8_sm<22>(tm, gg) : dt == 23 ? i8_sm<23>(tm, gg) : i8_sm<42>(tm, gg);   // (the i-quant downs)
+}
 size_t i8_smem_bytes(int gu, int dt, int tm, bool gg = false) {
     const size_t a = gu == 16 ? i8_sm<16>(tm, gg) : gu == 17 ? i8_sm<17>(tm, gg) : gu == 18 ? i8_sm<18>(tm, gg) : gu == 21 ? i8_sm<21>(tm, gg) : gu == 23 ? i8_sm<23>(tm, gg) :
                      gu == 19 ? i8_sm<19>(tm, gg) : gu == 29 ? i8_sm<29>(tm, gg) : gu == 42 ? i8_sm<42>(tm, gg) : gu == 12 ? i8_sm<12>(tm, gg) : gu == 13 ? i8_sm<13>(tm, gg) : gu == 14 ? i8_sm<14>(tm, gg) :
                      gu == 10 ? i8_sm<10>(tm, gg) : gu == 11 ? i8_sm<11>(tm, gg) : gu == 8 ? i8_sm<8>(tm, gg) : i8_sm<22>(tm, gg);
-    const size_t b = dt == 20 ? i8_sm<20>(tm, gg) : dt == 6 ? i8_sm<6>(tm, gg) : dt == 8 ? i8_sm<8>(tm, gg) : dt == 7 ? i8_sm<7>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : dt == 13 ? i8_sm<13>(tm, gg) :
-                     dt == 10 ? i8_sm<10>(tm, gg) : dt == 11 ? i8_sm<11>(tm, gg) : dt == 14 ? i8_sm<14>(tm, gg) : dt == 16 ? i8_sm<16>(tm, gg) : dt == 17 ? i8_sm<17>(tm, gg) : dt == 18 ? i8_sm<18>(tm, gg) :
-                     dt == 21 ? i8_sm<21>(tm, gg) : dt == 22 ? i8_sm<22>(tm, gg) : dt == 23 ? i8_sm<23>(tm, gg) : i8_sm<42>(tm, gg);   // (the i-quant downs)
+    const size_t b = i8_down_smem_bytes(dt, tm, gg);
     return a > b ? a : b;
 }
 int i8_env_int(const char* name, int dflt);
