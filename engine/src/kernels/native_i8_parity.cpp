@@ -605,6 +605,18 @@ int main(int argc, char** argv) {
         check(pr.first, pr.second, 512, 256, s, rng);
         check(pr.first, pr.second, 2048, 512, s, rng);
     }
+    // IQ4_XS gate/up with IQ4_XS down: every expert tensor of Qwen4-35B-A3B's IQ4_XS packs.  A card with too little shared memory per block for the pair
+    // may skip it; one that runs the IQ4_XS / IQ4_NL pair (the same gate/up tile) must run this one too.
+    {
+        const bool gu_runs = k::native_expert_i8_supported(k::native_expert_layout(23, 20, 2048, 512));
+        const int skipped = g_skipped;
+        check(23, 23, 512, 256, s, rng);
+        check(23, 23, 2048, 512, s, rng);
+        if (gu_runs && g_skipped != skipped) {
+            std::printf("%s/IQ4_XS skipped where %s/IQ4_NL runs  FAIL\n", name_of(23), name_of(23));
+            ++g_fail;
+        }
+    }
     if (g_run == 0) { std::printf("native_i8_parity: nothing ran (%d skipped: not covered on this device)\n", g_skipped); return 77; }
     if (g_skipped) std::printf("native_i8_parity: %d format rows skipped: not covered on this device\n", g_skipped);
     std::printf("native_i8_parity: %s\n", g_fail ? "FAILED" : "all ok");
