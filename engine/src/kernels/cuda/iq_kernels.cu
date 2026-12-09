@@ -8980,6 +8980,102 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     check("native_expert_i8/down");
 }
 
+namespace {
+// native_expert_i8_quantize's blocks from FP16 rows of stride ldx (k values a row, a multiple of 32: a warp is whole blocks)
+__global__ void i8_quantize_f16_kernel(const __half* __restrict__ x, long long ldx, long long k, block_q8_1* __restrict__ y, long long n) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float xi = __half2float(x[(i / k) * ldx + i % k]);
+    float amax = fabsf(xi);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d_inv = 127.0f / amax;
+    const long long ib = i / 32, iqs = i % 32;
+    y[ib].qs[iqs] = i8_code(xi, d_inv, amax);
+    if (iqs == 0) i8_put_scale(&y[ib], amax, d_inv);
+}
+// the down kernel's group tables for one group that holds every row: the weight, rows [0, T), each row written to its own index
+__global__ void i8_dense_records_kernel(unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups, int32_t* ent_dst, const void* w, int t) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < t) ent_dst[i] = i;
+    if (i == 0) {
+        *grp_ptr = (unsigned long long) (uintptr_t) w;
+        grp_start[0] = 0;
+        grp_start[1] = t;
+        *n_groups = 1;
+    }
+}
+constexpr size_t kI8DenseHead = 64;   // grp_ptr (8), grp_start (8), n_groups (4), tile_off (8), padded
+size_t i8_dense_xq_bytes(int64_t T, int64_t K) { return ((size_t) T * (size_t) (K / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255; }
+}  // namespace
+
+bool native_dense_i8_supported(int ggml_type, int64_t N, int64_t K) noexcept {
+    // the types native_dense_i8 has a case for; i8_d_type has more.  Q4_K is out because its down decode is the lossy qwen4-opt one (STRATA_Q4_OPT)
+    const bool covered = ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
+                         ggml_type == 23 || ggml_type == 42;
+    if (!covered || N <= 0 || K <= 0) return false;
+    return N % 64 == 0 && K % I8_KS == 0 && K % i8_block_vals(ggml_type) == 0 &&
+           (size_t) N * iq_row_bytes(ggml_type, K) < ((size_t) 1 << 32) &&   // 32-bit byte offsets of the weight rows
+           i8_down_smem_bytes(ggml_type, 2) <= i8_smem_limit();
+}
+
+size_t native_dense_i8_scratch_bytes(int64_t T, int64_t K) noexcept {
+    if (T <= 0 || K <= 0) return kI8DenseHead;
+    return i8_dense_xq_bytes(T, K) + kI8DenseHead + (((size_t) T * sizeof(int32_t) + 255) & ~(size_t) 255);
+}
+
+bool native_dense_i8(int ggml_type, const void* W, int64_t N, int64_t K, const uint16_t* X, int64_t ldx, float* Y, int64_t T, void* scratch,
+                     void* stream) {
+    if (!native_dense_i8_supported(ggml_type, N, K)) return false;
+    if (T <= 0) return true;
+    if (ldx <= 0) ldx = K;
+    if (ldx < K || (size_t) T * (size_t) (K / 32) * sizeof(block_q8_1) >= ((size_t) 1 << 32) || T > INT32_MAX / 2) return false;   // 32-bit activation offsets
+    cudaStream_t s = (cudaStream_t) stream;
+    uint8_t* const base = (uint8_t*) scratch;
+    block_q8_1* const xq = (block_q8_1*) base;
+    uint8_t* const head = base + i8_dense_xq_bytes(T, K);
+    unsigned long long* const grp_ptr = (unsigned long long*) head;
+    int32_t* const grp_start = (int32_t*) (head + 8);
+    int32_t* const n_groups = (int32_t*) (head + 16);
+    int32_t* const tile_off = (int32_t*) (head + 24);
+    int32_t* const ent_dst = (int32_t*) (head + kI8DenseHead);
+    const long long n = (long long) T * K;
+    i8_quantize_f16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>((const __half*) X, (long long) ldx, (long long) K, xq, n);
+    i8_dense_records_kernel<<<(unsigned) ((T + 255) / 256), 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, W, (int) T);
+    // the tile as native_expert_i8 picks it for one group of T entries, lowered until it fits the device's shared memory
+    const bool b_ok = N % 128 == 0 && K % 64 == 0;
+    int tm = (T >= 96 && b_ok && i8_tile8_allowed(ggml_type, ggml_type, false)) ? 8 : (int) std::max<int64_t>(2, std::min<int64_t>(4, (T + 8) / 16));
+    const size_t limit = i8_smem_limit();
+    while (tm > 2 && i8_down_smem_bytes(ggml_type, tm) > limit) tm = tm == 8 ? 4 : tm - 1;
+    const int bm = tm == 8 ? 128 : 16 * tm;
+    i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
+    NativeExpertLayout L{};
+    L.gu_type = ggml_type;
+    L.d_type = ggml_type;
+    L.n_embd = N;
+    L.n_ff = K;
+    L.d_row = iq_row_bytes(ggml_type, K);
+    L.down_off = 0;
+    L.bytes = (size_t) N * L.d_row;
+    I8Args a{grp_ptr, grp_start, n_groups, tile_off, nullptr, ent_dst, nullptr, xq, Y, L, T / bm + 1, 0,
+             i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), false};
+    switch (ggml_type) {
+        case 20: i8_launch<20, false>(tm, a, s); break;
+        case 6: i8_launch<6, false>(tm, a, s); break;
+        case 8: i8_launch<8, false>(tm, a, s); break;
+        case 7: i8_launch<7, false>(tm, a, s); break;
+        case 13: i8_launch<13, false>(tm, a, s); break;
+        case 14: i8_launch<14, false>(tm, a, s); break;
+        case 23: i8_launch<23, false>(tm, a, s); break;
+        case 42: i8_launch<42, false>(tm, a, s); break;
+        default:
+            std::fprintf(stderr, "native_dense_i8: no kernel for type %d, which native_dense_i8_supported took\n", ggml_type);
+            std::exit(1);
+    }
+    check("native_dense_i8");
+    return true;
+}
+
 void native_expert_set_expdec(int on) { g_expdec = on < 0 ? -1 : (on ? 1 : 0); }
 int native_expert_expdec() { return expdec_mode(); }
 void native_expert_set_expdec_params(const NativeExpertExpdecParams& p) {

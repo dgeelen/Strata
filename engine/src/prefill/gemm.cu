@@ -4,6 +4,7 @@
 #include "dense_dp4a.cuh"
 #endif
 #include "strata/kernels/dequant_bf16.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
@@ -1391,6 +1392,23 @@ bool points_into(const uint16_t* p, const uint16_t* b, int64_t n) {
     const auto u = reinterpret_cast<uintptr_t>(p), lo = reinterpret_cast<uintptr_t>(b);
     return b != nullptr && u >= lo && u < lo + (uintptr_t) n * 2;
 }
+// STRATA_DENSE_DP4A=1 (opt-in): Gemm::native's quantized dense weights on the int8 dot-product down kernel (native_dense_i8), read once.
+// On a card whose dp4a outruns its matrix units (GTX 16xx: ~4x FP32) that is the fast product; the activations go to int8 per 32 values.
+bool dense_dp4a_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DENSE_DP4A");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+// Tokens per native_dense_i8 call that fit `cap` bytes of scratch (0: not one).  A token costs its K / 32 int8 blocks (36 bytes)
+// and a row index; the 1024 covers the call's fixed tables and roundings, and the loop checks the exact size.
+int64_t dense_i8_rows(int64_t T, int64_t K, size_t cap) {
+    const size_t per = (size_t) (K / 32) * 36 + sizeof(int32_t);
+    int64_t rows = cap > 1024 ? std::min<int64_t>(T, (int64_t) ((cap - 1024) / per)) : 0;
+    while (rows > 0 && strata::kernels::native_dense_i8_scratch_bytes(rows, K) > cap) --rows;
+    return rows;
+}
 
 #if defined(STRATA_EXPERIMENTAL_SM60)
 // ---- Pascal, opt-in (STRATA_DENSE_F32=1): the dense projections' FP16-operand GEMMs as cublasSgemm ----------------
@@ -2280,6 +2298,30 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         const int64_t ldw = K + 64;
         if (strata::kernels::dequant_f16_ld(ggml_type, W_blocks, 0, N, K, ldw, scratch_, stream_) &&
             strata_pf_gemm_f16_ld(X, ldx > 0 ? ldx : K, scratch_, ldw, Y, T, N, K, ldy, beta, stream_)) {
+            return;
+        }
+    }
+#endif
+#if !defined(__HIPCC__)
+    // STRATA_DENSE_DP4A=1 (dense_dp4a_on): no dequantized copy of W; the tokens go through in slices that fit the dequant scratch.
+    // Accumulation (beta != 0) and an output stride wider than N stay on the paths below: the kernel writes rows of N.
+    if (dense_dp4a_on() && beta == 0.0f && (ldy <= 0 || ldy == N) && T > 0 && strata::kernels::native_dense_i8_supported(ggml_type, N, K)) {
+        const int64_t lx = ldx > 0 ? ldx : K;
+        const int64_t rows = dense_i8_rows(T, K, (size_t) scratch_elems_ * sizeof(uint16_t));
+        if (rows > 0) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                std::fprintf(stderr, "prefill gemm: quantized dense projections run on the int8 dot-product kernels (STRATA_DENSE_DP4A=1)\n");
+            for (int64_t t0 = 0; t0 < T; t0 += rows) {
+                const int64_t n = std::min(rows, T - t0);
+                if (!strata::kernels::native_dense_i8(ggml_type, W_blocks, N, K, X + t0 * lx, lx, Y + t0 * N, n, scratch_, stream_)) {
+                    std::fprintf(stderr, "prefill gemm: native_dense_i8 refused type %d, %lld x %lld, %lld tokens at stride %lld after "
+                                         "native_dense_i8_supported took it\n", ggml_type, (long long) N, (long long) K, (long long) n, (long long) lx);
+                    std::exit(1);
+                }
+            }
+            // the side dequant (STRATA_DEQUANT_SIDE) writes scratch_ once the compute stream has passed this event
+            if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
             return;
         }
     }

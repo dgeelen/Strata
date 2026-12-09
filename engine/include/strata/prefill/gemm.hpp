@@ -70,6 +70,9 @@ public:
     /// X's padded row stride, taken only by STRATA_PF_PAD's path (0 = K).
     /// On an MMQ build a beta = 0 product whose type is covered, whose K is a multiple of 256 values and whose matrix fits
     /// the card's shared memory runs through llama.cpp's int8 MMQ instead (opt-in: STRATA_DENSE_MMQ=1).
+    /// On a CUDA build a beta = 0 product with rows of N whose type and shape native_dense_i8_supported() covers runs on
+    /// the int8 dp4a down kernel instead, X quantized to int8 per 32 values, in token slices that fit the scratch
+    /// (opt-in: STRATA_DENSE_DP4A=1).
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0, const uint16_t* X_bf16 = nullptr);
     bool bf16_cat2(const uint16_t* X, const uint16_t* W1, const uint16_t* W2, float* Y,

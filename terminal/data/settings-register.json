@@ -8495,6 +8495,51 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DENSE_DP4A",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/gemm.cu",
+     "line": 1399,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/prefill/gemm_dense_dp4a_side_parity.cu",
+     "line": 58
+    },
+    {
+     "file": "engine/src/prefill/gemm_dense_dp4a_side_parity.cu",
+     "line": 61
+    },
+    {
+     "file": "engine/src/prefill/gemm_dense_i8_parity.cu",
+     "line": 50
+    },
+    {
+     "file": "engine/src/prefill/gemm_dense_i8_parity.cu",
+     "line": 53
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "opt-in: Gemm::native's quantized dense projections (beta = 0, rows of N) on the int8 dp4a down kernel (native_dense_i8), activations to int8 per 32 values; for cards whose dp4a outruns their matrix units (GTX 16xx). CUDA only. [src/prefill/gemm.cu]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DENSE_F32",
    "backends": [
     "cuda"
@@ -14296,7 +14341,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1382,
+     "line": 1383,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
