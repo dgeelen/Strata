@@ -6,11 +6,13 @@
 //   native_expert_i8_floor_gated                           false: no P100 class rule without the kernels
 //   native_expert_i8_scratch_bytes                         the size formula of iq_kernels.cu (keep in step)
 //   native_expert_i8                                       stops the engine with its name, like stubs.cpp, if it is ever reached
+//   Gemm::native_i8 (STRATA_HC_DP4A's product)             false: not run, so the switch stops the prompt path with its own error
 
 #include <cstddef>
 #include <cstdint>
 
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/prefill/gemm.hpp"
 
 namespace strata::metal_engine { void missing(const char* name); }
 
@@ -37,3 +39,5 @@ void native_expert_i8(const NativeExpertLayout&, const unsigned long long*, cons
     strata::metal_engine::missing("strata::kernels::native_expert_i8");
 }
 }  // namespace strata::kernels
+
+bool strata::prefill::Gemm::native_i8(const uint16_t*, bool, int, const void*, float*, int64_t, int64_t, int64_t, int64_t) { return false; }
