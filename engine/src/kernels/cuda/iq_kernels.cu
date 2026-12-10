@@ -8981,11 +8981,13 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
 }
 
 namespace {
-// native_expert_i8_quantize's blocks from FP16 rows of stride ldx (k values a row, a multiple of 32: a warp is whole blocks)
-__global__ void i8_quantize_f16_kernel(const __half* __restrict__ x, long long ldx, long long k, block_q8_1* __restrict__ y, long long n) {
+// native_expert_i8_quantize's blocks from FP16 or BF16 rows of stride ldx (k values a row, a multiple of 32: a warp is whole blocks)
+template <bool BF16>
+__global__ void i8_quantize_16_kernel(const uint16_t* __restrict__ x, long long ldx, long long k, block_q8_1* __restrict__ y, long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const float xi = __half2float(x[(i / k) * ldx + i % k]);
+    const uint16_t b = x[(i / k) * ldx + i % k];
+    const float xi = BF16 ? __uint_as_float((uint32_t) b << 16) : __half2float(__ushort_as_half(b));
     float amax = fabsf(xi);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
@@ -9025,7 +9027,7 @@ size_t native_dense_i8_scratch_bytes(int64_t T, int64_t K) noexcept {
 }
 
 bool native_dense_i8(int ggml_type, const void* W, int64_t N, int64_t K, const uint16_t* X, int64_t ldx, float* Y, int64_t T, void* scratch,
-                     void* stream) {
+                     void* stream, bool x_bf16) {
     if (!native_dense_i8_supported(ggml_type, N, K)) return false;
     if (T <= 0) return true;
     if (ldx <= 0) ldx = K;
@@ -9040,7 +9042,10 @@ bool native_dense_i8(int ggml_type, const void* W, int64_t N, int64_t K, const u
     int32_t* const tile_off = (int32_t*) (head + 24);
     int32_t* const ent_dst = (int32_t*) (head + kI8DenseHead);
     const long long n = (long long) T * K;
-    i8_quantize_f16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>((const __half*) X, (long long) ldx, (long long) K, xq, n);
+    if (x_bf16)
+        i8_quantize_16_kernel<true><<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(X, (long long) ldx, (long long) K, xq, n);
+    else
+        i8_quantize_16_kernel<false><<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(X, (long long) ldx, (long long) K, xq, n);
     i8_dense_records_kernel<<<(unsigned) ((T + 255) / 256), 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, W, (int) T);
     // the tile as native_expert_i8 picks it for one group of T entries, lowered until it fits the device's shared memory
     const bool b_ok = N % 128 == 0 && K % 64 == 0;

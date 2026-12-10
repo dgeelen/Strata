@@ -1024,6 +1024,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(gemm_dense_i8_parity PRIVATE strata_prefill )
     add_test(NAME gemm_dense_i8_parity COMMAND gemm_dense_i8_parity)
     set_tests_properties(gemm_dense_i8_parity PROPERTIES SKIP_RETURN_CODE 77)
+    # Gemm::native_i8 (STRATA_HC_DP4A's product): FP16 or BF16 activations on the int8 down kernel, BF16 past FP16's range included, and
+    # a shape the kernel does not cover refused with Y untouched (GPU, synthetic, no model; 77 without a device)
+    add_executable(gemm_native_i8_parity src/prefill/gemm_native_i8_parity.cu)
+    target_link_libraries(gemm_native_i8_parity PRIVATE strata_prefill )
+    add_test(NAME gemm_native_i8_parity COMMAND gemm_native_i8_parity)
+    set_tests_properties(gemm_native_i8_parity PROPERTIES SKIP_RETURN_CODE 77)
     # STRATA_DENSE_DP4A=1 with STRATA_DEQUANT_SIDE: int8 calls between side-dequantized ones, bitwise against the serial form, each on the route
     # it should take (GPU, synthetic, no model; 77 without a device)
     add_executable(gemm_dense_dp4a_side_parity src/prefill/gemm_dense_dp4a_side_parity.cu)

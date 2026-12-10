@@ -90,6 +90,12 @@ public:
     bool native_bf16_out(const uint16_t* X_bf16, int ggml_type, const void* W_blocks, uint16_t* Y_bf16,
                          int64_t T, int64_t N, int64_t K);
     bool w16_bf16_cached(const void* p1, const void* p2 = nullptr, const void* p3 = nullptr) const;
+    /// Y (rows of N, overwritten) = X W^T on the int8 dp4a down kernel, whatever STRATA_DENSE_DP4A says: W native GGUF blocks of
+    /// `ggml_type`, X FP16 or (x_bf16) BF16 rows of stride `ldx` (0 = K), quantized to int8 per 32 values, in token slices that fit
+    /// the scratch.  False, with nothing launched, when native_dense_i8_supported() does not cover the type and shape or the
+    /// scratch holds not one token.  CUDA builds; elsewhere always false.
+    bool native_i8(const uint16_t* X, bool x_bf16, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
+                   int64_t ldx = 0);
 
     /// HIP gfx103x (prompt_f16()): bf16() takes X as the FP16 image the prompt path's kernels write (set_act_f16),
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in

@@ -2282,6 +2282,31 @@ __global__ void f16_to_bf16_inplace_r9700_kernel(uint16_t* __restrict__ p, int64
 }
 #endif
 
+bool Gemm::native_i8(const uint16_t* X, bool x_bf16, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
+                     int64_t ldx) {
+#if !defined(__HIPCC__)
+    if (!strata::kernels::native_dense_i8_supported(ggml_type, N, K)) return false;
+    if (T <= 0) return true;
+    const int64_t lx = ldx > 0 ? ldx : K;
+    const int64_t rows = dense_i8_rows(T, K, (size_t) scratch_elems_ * sizeof(uint16_t));
+    if (rows <= 0) return false;
+    for (int64_t t0 = 0; t0 < T; t0 += rows) {
+        const int64_t n = std::min(rows, T - t0);
+        if (!strata::kernels::native_dense_i8(ggml_type, W_blocks, N, K, X + t0 * lx, lx, Y + t0 * N, n, scratch_, stream_, x_bf16)) {
+            std::fprintf(stderr, "prefill gemm: native_dense_i8 refused type %d, %lld x %lld, %lld tokens at stride %lld after "
+                                 "native_dense_i8_supported took it\n", ggml_type, (long long) N, (long long) K, (long long) n, (long long) lx);
+            std::exit(1);
+        }
+    }
+    // the side dequant (STRATA_DEQUANT_SIDE) writes scratch_ once the compute stream has passed this event
+    if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+    return true;
+#else
+    (void) X; (void) x_bf16; (void) ggml_type; (void) W_blocks; (void) Y; (void) T; (void) N; (void) K; (void) ldx;
+    return false;
+#endif
+}
+
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx, const uint16_t* X_bf16) {
 #ifdef STRATA_USE_HIP
@@ -2305,25 +2330,11 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #if !defined(__HIPCC__)
     // STRATA_DENSE_DP4A=1 (dense_dp4a_on): no dequantized copy of W; the tokens go through in slices that fit the dequant scratch.
     // Accumulation (beta != 0) and an output stride wider than N stay on the paths below: the kernel writes rows of N.
-    if (dense_dp4a_on() && beta == 0.0f && (ldy <= 0 || ldy == N) && T > 0 && strata::kernels::native_dense_i8_supported(ggml_type, N, K)) {
-        const int64_t lx = ldx > 0 ? ldx : K;
-        const int64_t rows = dense_i8_rows(T, K, (size_t) scratch_elems_ * sizeof(uint16_t));
-        if (rows > 0) {
-            static std::atomic<bool> said{false};
-            if (!said.exchange(true))
-                std::fprintf(stderr, "prefill gemm: quantized dense projections run on the int8 dot-product kernels (STRATA_DENSE_DP4A=1)\n");
-            for (int64_t t0 = 0; t0 < T; t0 += rows) {
-                const int64_t n = std::min(rows, T - t0);
-                if (!strata::kernels::native_dense_i8(ggml_type, W_blocks, N, K, X + t0 * lx, lx, Y + t0 * N, n, scratch_, stream_)) {
-                    std::fprintf(stderr, "prefill gemm: native_dense_i8 refused type %d, %lld x %lld, %lld tokens at stride %lld after "
-                                         "native_dense_i8_supported took it\n", ggml_type, (long long) N, (long long) K, (long long) n, (long long) lx);
-                    std::exit(1);
-                }
-            }
-            // the side dequant (STRATA_DEQUANT_SIDE) writes scratch_ once the compute stream has passed this event
-            if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
-            return;
-        }
+    if (dense_dp4a_on() && beta == 0.0f && (ldy <= 0 || ldy == N) && T > 0 && native_i8(X, false, ggml_type, W_blocks, Y, T, N, K, ldx)) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            std::fprintf(stderr, "prefill gemm: quantized dense projections run on the int8 dot-product kernels (STRATA_DENSE_DP4A=1)\n");
+        return;
     }
 #endif
     if (ldx > 0 && ldx != K) {

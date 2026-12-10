@@ -1226,6 +1226,13 @@ inline bool hc_upmix() {
     return false;
 #endif
 }
+// STRATA_HC_DP4A=1 (opt-in, read once): the hyper-connection read's down / up projections on the int8 dp4a down kernel
+// (Gemm::native_i8), straight from the Q8_0 copies STRATA_HC_Q8 keeps (WeightRef::hc_q8): no dequantization to BF16 per half and no
+// BF16 GEMM.  For cards whose dp4a outruns their matrix units (GTX 16xx).  CUDA only.
+inline bool hc_dp4a() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_HC_DP4A"); return e != nullptr && std::atoi(e) != 0; }();
+    return v;
+}
 // CUDA: the fused read only on chunks of 33+ tokens - below that cuBLAS's up GEMM takes another kernel, rounding-level
 // apart, so short chunks keep the default pair
 inline int64_t hc_upmix_min_t() {
@@ -4906,6 +4913,36 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     if (transient_w) gm.set_bf16_nocache(false);
     return true;
 }
+// STRATA_HC_DP4A=1: the hyper-connection read takes the int8 route only with STRATA_HC_Q8's copies to read, without
+// STRATA_PREFILL_BF16X2's low-order second operand (which asks for more precision than int8 activations keep), and without the
+// padded down kernels (STRATA_PF_HCDOWN, STRATA_HCD_EXACT): those read BF16 rows and would take the down projection instead.
+bool hc_dp4a_ready(const core::WeightRef* wd, const core::WeightRef* wu, bool lo_parts, const std::string& name, std::string& err) {
+    if (!wd->hc_q8 || !wu->hc_q8) {
+        err = "prefill: STRATA_HC_DP4A=1 reads the Q8_0 copies STRATA_HC_Q8 makes, and " + name + " has none (set STRATA_HC_Q8=1)";
+        return false;
+    }
+    if (lo_parts) {
+        err = "prefill: STRATA_HC_DP4A=1 and STRATA_PREFILL_BF16X2 both take the hyper-connection read; turn one off";
+        return false;
+    }
+    if (hc_pad()) {
+        err = "prefill: STRATA_HC_DP4A=1 and STRATA_PF_HCDOWN / STRATA_HCD_EXACT both take the hyper-connection down projection; turn one off";
+        return false;
+    }
+    return true;
+}
+// Y = X W^T for a hyper-connection projection, from its Q8_0 copy.  X is BF16 unless x_f16: that holds on CUDA, the only build
+// native_i8 runs on (HIP's FP16 prompt path writes FP16 without x_f16, and there the call fails here).
+bool hc_i8_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, bool x_f16, float* Y, int64_t T, int64_t ldx, const std::string& name,
+                std::string& err) {
+    const bool ct = g_cold.begin();
+    if (!gm.native_i8(X, !x_f16, 8, w->hc_q8, Y, T, w->ne1, w->ne0, ldx)) {
+        err = "prefill: STRATA_HC_DP4A could not run " + name + " on the int8 kernel";
+        return false;
+    }
+    if (ct) g_cold.end("native_i8", name, T, w->ne1, w->ne0);
+    return true;
+}
 
 }  // namespace
 
@@ -6442,9 +6479,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                                       *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                 if (!wn || !wd || !wu || !wi) return false;
+                const bool hc_i8 = hc_dp4a();   // STRATA_HC_DP4A: down / up from the Q8_0 copies on the int8 kernel
+                if (hc_i8 && !hc_dp4a_ready(wd, wu, m.xn16_lo || m.lo16_lo, v.name(sd.c_str()), err)) return false;
                 // STRATA_HC_Q8 without a bf16 copy: this path's GEMMs read bf16, so the matrices are dequantized per half
                 core::WeightRef wd_q8, wu_q8;
-                if (!wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
+                if (!hc_i8 && !wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
                     wd_q8 = *wd; wu_q8 = *wu;
                     wd_q8.data = core::NativeDense::hc_bf16_view(*wd, m.cs, 0, 0);
                     wu_q8.data = core::NativeDense::hc_bf16_view(*wu, m.cs, 1, 0);
@@ -6522,7 +6561,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
 #endif
                 if (!hdown_silu) {
-                    if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                    if (!hcd && !hdown &&
+                        !(hc_i8 ? hc_i8_proj(m.gemm, wd, m.xn16, xf16, m.lo, T, ldx != D ? ldx : 0, sd, err)
+                                : bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16))) return false;
                     gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 }
                 pt.mark(kPfHcUp, cs);
@@ -6582,7 +6623,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 uint16_t* const mixed_h_out = need_mixed_h ? m.mixed_h : nullptr;
                 bool upmixed = false;
                 // on the FP16 prompt path (m.f16_io) lo16 holds FP16 bits (act16) and gr_upmix reads it on the FP16 matrix-core builtin (g_act_f16)
-                if (wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
+                if (!hc_i8 && wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
                     wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
                     static int checks = [] { const char* e = std::getenv("STRATA_HC_UPMIX_CHECK"); return e ? std::atoi(e) : 0; }();
                     if (checks > 0) {   // the default pair first, kept for the comparison
@@ -6614,7 +6655,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                            m.grs, (const float*) wn->data, mixed_out, m.mixed_bf, mixed_h_out, T, m.cs, use_r16);
                     }
                 }
-                if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
+                if (!upmixed && !(hc_i8 ? hc_i8_proj(m.gemm, wu, m.lo16, false, m.gated, T, 0, su, err)
+                                        : bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs))) return false;
                 pt.mark(kPfHcInj, cs);
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                 if (!hcd && inj_ready && pf_fuse_inject_mode() == 2 && inj_alt != nullptr) {
@@ -13092,10 +13134,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                                           *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                     if (!wn || !wd || !wu || !wi) return false;
+                    const bool hc_i8 = hc_dp4a();   // STRATA_HC_DP4A: down / up from the Q8_0 copies on the int8 kernel
+                    if (hc_i8 && !hc_dp4a_ready(wd, wu, m.xn16_lo || m.lo16_lo, v.name(sd.c_str()), err)) return false;
                     // STRATA_HC_Q8 without a bf16 copy (0.2.2's run_impl): this path's GEMMs read bf16, so the matrices
                     // are dequantized per half
                     core::WeightRef wd_q8, wu_q8;
-                    if (!wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
+                    if (!hc_i8 && !wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
                         wd_q8 = *wd; wu_q8 = *wu;
                         wd_q8.data = core::NativeDense::hc_bf16_view(*wd, cs, 0, 0);
                         wu_q8.data = core::NativeDense::hc_bf16_view(*wu, cs, 1, 0);
@@ -13111,9 +13155,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #ifdef STRATA_RTX30_CUDA
                     m.gemm.invalidate_x_cache();
 #endif  // STRATA_RTX30_CUDA
-                    if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, 0, cs)) return false;
+                    if (!(hc_i8 ? hc_i8_proj(m.gemm, wd, m.xn16, false, m.lo, T, 0, sd, err)
+                                : bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, 0, cs))) return false;
                     gr_silu(m.lo, m.lo16, T, cs, m.lo16_lo);
-                    if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs)) return false;
+                    if (!(hc_i8 ? hc_i8_proj(m.gemm, wu, m.lo16, false, m.gated, T, 0, su, err)
+                                : bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs))) return false;
                     if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, 0, cs)) return false;
                     if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
                     else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,

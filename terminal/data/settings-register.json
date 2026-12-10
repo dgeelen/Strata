@@ -8526,6 +8526,14 @@
     {
      "file": "engine/src/prefill/gemm_dense_i8_parity.cu",
      "line": 53
+    },
+    {
+     "file": "engine/src/prefill/gemm_native_i8_parity.cu",
+     "line": 69
+    },
+    {
+     "file": "engine/src/prefill/gemm_native_i8_parity.cu",
+     "line": 71
     }
    ],
    "engine_defaults": [],
@@ -21694,6 +21702,34 @@
    "status": "default",
    "owner": "sycl/kernels",
    "note": "[auto] on unless set to 0 (sycl/src/kernels/cuda/fused_gr.dp.cpp:2451)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HC_DP4A",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 1233,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "opt-in: the hyper-connection read's down / up projections in the prompt path on the int8 dp4a down kernel (Gemm::native_i8, activations to int8 per 32 values, BF16 read as BF16), straight from STRATA_HC_Q8's Q8_0 copies (needs STRATA_HC_Q8=1; refused with STRATA_PREFILL_BF16X2). For cards whose dp4a outruns their matrix units (GTX 16xx). CUDA only. [src/prefill/prefill.cpp]",
    "retire_after": "",
    "retired_in": ""
   },
