@@ -95,6 +95,13 @@ using I8P32 = const I8_AS uint32_t*;
 __device__ __forceinline__ uint32_t i8_ld16(I8P p) { return *(I8P16) p; }   // 2-byte aligned only
 __device__ __forceinline__ uint32_t i8_ld8(I8P p) { return *p; }
 __device__ __forceinline__ uint32_t i8_ldw(I8P p) { return *(I8P32) p; }   // 4-byte aligned
+// 8 bytes (p 8-byte aligned) as one load on CUDA.  HIP reads them 4 bytes at a time: its vector types are
+// classes, which cannot be copied out of address_space(1).
+#if defined(__HIPCC__)
+__device__ __forceinline__ uint2 i8_ld64(I8P p) { return make_uint2(i8_ldw(p), i8_ldw(p + 4)); }
+#else
+__device__ __forceinline__ uint2 i8_ld64(I8P p) { return *(const uint2*) p; }
+#endif
 __device__ __forceinline__ float i8_half(uint32_t w) { return __half2float(__ushort_as_half((unsigned short) w)); }
 // The activation image of these kernels (the call's x rows and the H the gate/up epilogue writes): blocks of 32 values {float d; int8 q[32]}, 36 bytes (the q8_1 block's size, so the
 // tables and strides are unchanged), numbers as MMQ's quantizer (quantize_mmq_q8_1, layout D4): d_inv = 127 / amax, q = round(x * d_inv), d = 1 / d_inv, the scale kept in FP32.
@@ -969,8 +976,11 @@ struct I8BSmem {
                          total = (o_src + I8B_BM + 3) / 4 * 4;
     static constexpr size_t bytes = (size_t) total * 4;
 };
-// the raw pieces of sub-block `ib` of the block at bp (one load per piece, see i8_load for the stage-uniform form used by the other tiles)
-template <int T>
+// the raw pieces of sub-block `ib` of the block at bp (one load per piece, see i8_load for the stage-uniform form used by the other tiles).
+// A8: bp is 8-byte aligned.  IQ4_XS then reads its 16 code bytes and its 8 bytes of scales as three 8-byte loads instead of twelve 16-bit ones:
+// on NVIDIA every 32-bit piece is otherwise two 16-bit loads (i8_ld32), and a warp's loads, one row a lane pair, fill the load queue
+// (Nsight Compute on a GTX 1660 Ti, Qwen4's shape at the profiler's fixed clock: lg_throttle, the first stall, -33 to -40%; gate/up and down 5-6% faster).
+template <int T, bool A8 = false>
 __device__ __forceinline__ void i8_load_bp(I8P bp, int ib, uint32_t (&r)[I8NR<T>]) {
     if constexpr (T == 12 || T == 13) {
         constexpr uint32_t QS = T == 12 ? 16 : 48;
@@ -991,8 +1001,13 @@ __device__ __forceinline__ void i8_load_bp(I8P bp, int ib, uint32_t (&r)[I8NR<T>
     } else if constexpr (T == 7) {
         r[0] = i8_ldw(bp + 8); r[1] = i8_ldw(bp + 12); r[2] = i8_ldw(bp + 16); r[3] = i8_ldw(bp + 20); r[4] = i8_ldw(bp + 4); r[5] = i8_ldw(bp);
     } else if constexpr (T == 23) {
-        r[0] = i8_ld32(bp + 8 + 16 * ib); r[1] = i8_ld32(bp + 12 + 16 * ib); r[2] = i8_ld32(bp + 16 + 16 * ib); r[3] = i8_ld32(bp + 20 + 16 * ib);
-        r[4] = i8_ld32(bp); r[5] = i8_ld32(bp + 4);
+        if constexpr (A8) {
+            const uint2 c0 = i8_ld64(bp + 8 + 16 * ib), c1 = i8_ld64(bp + 16 + 16 * ib), h = i8_ld64(bp);
+            r[0] = c0.x; r[1] = c0.y; r[2] = c1.x; r[3] = c1.y; r[4] = h.x; r[5] = h.y;
+        } else {
+            r[0] = i8_ld32(bp + 8 + 16 * ib); r[1] = i8_ld32(bp + 12 + 16 * ib); r[2] = i8_ld32(bp + 16 + 16 * ib); r[3] = i8_ld32(bp + 20 + 16 * ib);
+            r[4] = i8_ld32(bp); r[5] = i8_ld32(bp + 4);
+        }
     } else if constexpr (T == 19) {
         r[0] = i8_ld32(bp + 2 + 4 * ib); r[1] = i8_ld16(bp + 34 + 2 * ib); r[2] = i8_ld16(bp);
     } else if constexpr (T == 29) {
@@ -1096,13 +1111,17 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         a_vo = (uint32_t) ((size_t) (src >= 0 ? src : 0) * (size_t) ((K / 32) * 36) + (size_t) ba * 36);
     }
 
+    // every block of the tile 8-byte aligned (uniform: the blob, the halves and the row stride; 136-byte IQ4_XS blocks keep it from block to block)
+    const bool a8 = T == 23 && ((((uintptr_t) blob) | (uintptr_t) L.up_off | (uintptr_t) L.down_off | (uintptr_t) wrb) & 7u) == 0;
     auto load_w = [&](int st, uint32_t (&r)[I8NR<T>]) {
         const int sb = 2 * st + wp;
         int bi, ib;
         if constexpr (i8_block_vals(T) == 256) { bi = sb >> 3; ib = sb & 7; }
         else if constexpr (i8_block_vals(T) == 64) { bi = sb >> 1; ib = sb & 1; }
         else { bi = sb; ib = 0; }
-        i8_load_bp<T>(wrowb + (size_t) bi * i8_block_bytes(T), ib, r);
+        I8P const bp = wrowb + (size_t) bi * i8_block_bytes(T);
+        if (a8) i8_load_bp<T, true>(bp, ib, r);
+        else i8_load_bp<T>(bp, ib, r);
     };
     auto store_w = [&](int b, int st, const uint32_t (&r)[I8NR<T>]) {
         uint32_t q[8], w[I8NW<T>];

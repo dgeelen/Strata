@@ -535,6 +535,47 @@ int check_q2k(bool enabled, bool prompt, cudaStream_t s, std::mt19937& rng) {
     return g_fail ? 1 : 0;
 }
 
+// The same blobs at a smaller alignment give the same bits.  Expert tensors come from a GGUF file, so a blob is aligned to whatever the file and the
+// pack give it; the kernels read 8-byte pieces where the blob, its rows and its halves allow, 2-byte pieces otherwise, and either way the codes, the
+// scales and the order of the sums are the same.  Every tile, the blobs copied to `off` bytes past a 256-byte boundary.
+void check_alignment(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng) {
+    set_env("STRATA_I8_SMEM_LIMIT", "0");
+    set_env("STRATA_I8_N8", "0");
+    if (!k::native_expert_i8_supported(k::native_expert_layout(gu, dt, H, FF))) {
+        std::printf("%-8s/%-7s %5lld x %4lld  alignment: skipped: not covered on this device\n", name_of(gu), name_of(dt), (long long) H, (long long) FF);
+        ++g_skipped;
+        return;
+    }
+    ++g_run;
+    Setup S(gu, dt, H, FF, 40, 8, 12, rng, s);
+    const size_t span = S.slot * (size_t) S.n_blobs;
+    uint8_t* moved = dalloc<uint8_t>(span + 8);
+    int bad = 0, calls = 0;
+    for (const int tm : {2, 3, 4, 8}) {
+        set_env("STRATA_I8_TM", std::to_string(tm).c_str());
+        S.plan_sizes({130, 0, 33, 64, 1}, 9, rng, s);
+        const auto want = S.result(true, 0x00, s);
+        std::vector<unsigned long long> p((size_t) S.cap);
+        ck(cudaMemcpy(p.data(), S.ptr, p.size() * 8, cudaMemcpyDeviceToHost), "ptr");
+        for (const int off : {2, 4}) {
+            ck(cudaMemsetAsync(moved, 0, span + 8, s), "memset");
+            ck(cudaMemcpyAsync(moved + off, S.blobs, span, cudaMemcpyDeviceToDevice, s), "move");
+            std::vector<unsigned long long> q(p);
+            for (auto& v : q)
+                if (v >= (unsigned long long) S.blobs && v < (unsigned long long) (S.blobs + span)) v = v - (unsigned long long) S.blobs + (unsigned long long) (moved + off);
+            ck(cudaMemcpyAsync(S.ptr, q.data(), q.size() * 8, cudaMemcpyHostToDevice, s), "ptr");
+            const auto got = S.result(true, 0x00, s);
+            ++calls;
+            if (hash_bits(got) != hash_bits(want)) { std::printf("  tm %d: blobs at +%d bytes changed the bits  FAIL\n", tm, off); ++bad; }
+        }
+        ck(cudaMemcpyAsync(S.ptr, p.data(), p.size() * 8, cudaMemcpyHostToDevice, s), "ptr");
+        ck(cudaStreamSynchronize(s), "ptr restore");
+    }
+    cudaFree(moved);
+    std::printf("%-8s/%-7s %5lld x %4lld  alignment, %d calls: %s\n", name_of(gu), name_of(dt), (long long) H, (long long) FF, calls, bad ? "FAIL" : "ok");
+    g_fail += bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -617,6 +658,9 @@ int main(int argc, char** argv) {
             ++g_fail;
         }
     }
+    // sixth wave: blobs that are only 2- or 4-byte aligned (check_alignment)
+    for (const auto& pr : std::vector<std::pair<int, int>>{{23, 23}, {23, 20}})
+        check_alignment(pr.first, pr.second, 2048, 512, s, rng);
     if (g_run == 0) { std::printf("native_i8_parity: nothing ran (%d skipped: not covered on this device)\n", g_skipped); return 77; }
     if (g_skipped) std::printf("native_i8_parity: %d format rows skipped: not covered on this device\n", g_skipped);
     std::printf("native_i8_parity: %s\n", g_fail ? "FAILED" : "all ok");
