@@ -576,6 +576,54 @@ void check_alignment(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std:
     g_fail += bad;
 }
 
+// IQ4_XS gate/up: tile 8 (i8b_kernel) turns its 32-value sums into floats without the conversion instruction (i8b_magic), exact only within
+// bounds; tile 4 converts.  Both must give the same bits, on the random data and on data at the bound: every code -127, every scale -32 and
+// every activation at +127, so each sum is -516,128 and each scaled sum 16,516,096 (the largest a block can give).
+void check_magic_bound(int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng) {
+    const int gu = 23, dt = 23;
+    set_env("STRATA_I8_SMEM_LIMIT", "0");
+    set_env("STRATA_I8_N8", "0");
+    if (!k::native_expert_i8_supported(k::native_expert_layout(gu, dt, H, FF))) {
+        std::printf("IQ4_XS  /IQ4_XS  %5lld x %4lld  bound: skipped: not covered on this device\n", (long long) H, (long long) FF);
+        ++g_skipped;
+        return;
+    }
+    ++g_run;
+    Setup S(gu, dt, H, FF, 40, 8, 12, rng, s);
+    int bad = 0;
+    const auto tiles_agree = [&](const char* what) {
+        S.plan_sizes({130, 0, 33, 64, 1}, 9, rng, s);
+        set_env("STRATA_I8_TM", "4");
+        const auto t4 = S.result(true, 0x00, s);
+        set_env("STRATA_I8_TM", "8");
+        const auto t8 = S.result(true, 0x00, s);
+        size_t finite_nonzero = 0;
+        for (int e = S.active_lo; e < S.active_hi; ++e)
+            for (int64_t col = 0; col < H; ++col) {
+                const float v = t8[(size_t) S.dst_h[(size_t) e] * (size_t) H + (size_t) col];
+                finite_nonzero += std::isfinite(v) && v != 0.0f;
+            }
+        if (hash_bits(t4) != hash_bits(t8)) { std::printf("  %s: tile 8 and tile 4 differ in the bits  FAIL\n", what); ++bad; }
+        if (finite_nonzero == 0) { std::printf("  %s: no finite non-zero output  FAIL\n", what); ++bad; }
+    };
+    tiles_agree("random data");
+    // IQ4_XS block: d (fp16), scales_h, scales_l[4], qs[128]; all-zero scales give ls - 32 = -32, all-zero codes the codebook's first value, -127
+    const size_t gu_bytes = (size_t) (2 * FF) * (size_t) (H / 256) * 136;
+    std::vector<uint8_t> rows(gu_bytes, 0);
+    for (size_t o = 0; o < gu_bytes; o += 136) rows[o + 1] = 0x04;   // d = 2^-14 keeps the outputs finite
+    for (int b = 0; b < S.n_blobs; ++b) ck(cudaMemcpyAsync(S.blobs + S.slot * (size_t) b, rows.data(), gu_bytes, cudaMemcpyHostToDevice, s), "bound rows");
+    std::vector<float> x((size_t) S.T * (size_t) H, 1.0f);   // one value per q8_1 block: every code +127
+    float* dx = dalloc<float>(x.size());
+    ck(cudaMemcpyAsync(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice, s), "bound x");
+    k::native_expert_i8_quantize(dx, S.T, H, S.xq8, s);
+    ck(cudaStreamSynchronize(s), "bound quantize");
+    cudaFree(dx);
+    tiles_agree("at the bound");
+    std::printf("IQ4_XS  /IQ4_XS  %5lld x %4lld  tile 8 against tile 4, bit for bit (random, at the bound): %s\n", (long long) H, (long long) FF,
+                bad ? "FAIL" : "ok");
+    g_fail += bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -661,6 +709,8 @@ int main(int argc, char** argv) {
     // sixth wave: blobs that are only 2- or 4-byte aligned (check_alignment)
     for (const auto& pr : std::vector<std::pair<int, int>>{{23, 23}, {23, 20}})
         check_alignment(pr.first, pr.second, 2048, 512, s, rng);
+    // seventh wave: tile 8's exact float sums at their bound (check_magic_bound)
+    check_magic_bound(2048, 512, s, rng);
     if (g_run == 0) { std::printf("native_i8_parity: nothing ran (%d skipped: not covered on this device)\n", g_skipped); return 77; }
     if (g_skipped) std::printf("native_i8_parity: %d format rows skipped: not covered on this device\n", g_skipped);
     std::printf("native_i8_parity: %s\n", g_fail ? "FAILED" : "all ok");

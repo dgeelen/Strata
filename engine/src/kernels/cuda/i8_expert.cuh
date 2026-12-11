@@ -974,6 +974,18 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
 //   groups 5r and 5r + 2 are 8 distinct ones.  A warp still covers the same 16 rows, so its global loads touch the same addresses.
 // I8B_LD = 20 keeps the dot loop's 16-byte weight reads (row = lane + 32 i, groups 5 lane mod 8) free of conflicts.
 constexpr int I8B_BM = 128, I8B_LD = 20, I8B_KS = 64, I8B_HS = 128 + 16, I8B_NF = 4;
+// IQ4_XS in i8b_kernel: the 32-value sum s is converted to float without an int-to-float conversion (a quarter-rate instruction here):
+// its dp4a chain starts at the bits of 1.5 x 2^23 (I8B_MAGIC), so for |s| < 2^22 the result's bits are the float 1.5 x 2^23 + s, and
+// subtracting 1.5 x 2^23 gives s exactly.  |s| <= 32 x 127 x 127 = 516,128.  The scale (-32..31) is kept as a float and multiplied after:
+// |s x scale| < 2^24, so float(s) x float(scale) is exact and equals float(s x scale), the other kernels' result, bit for bit.
+// Gate/up only: there it took 4% of the cycles off (GTX 1660 Ti, Qwen4's shape, 4,096 tokens), while the down kernel (8 stages, not 32) ran 2.7%
+// slower with it, with fewer conversion stalls and 1.4% more instructions; the cause was not found.
+#if defined(__HIPCC__)
+__host__ __device__ constexpr bool i8b_magic(int) { return false; }
+#else
+__host__ __device__ constexpr bool i8b_magic(int t) { return t == 23; }
+#endif
+constexpr int I8B_MAGIC = 0x4B400000;
 __device__ __forceinline__ int i8b_row(int tid) {
     const int k = tid >> 1;
     return (k & ~6) | ((k & 2) << 1) | ((k & 4) >> 1);
@@ -1146,7 +1158,8 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
         dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
         uint32_t* const rr = s_r + b * SM::SZ_R + wp * I8B_HS + wr;
-        if constexpr (!i8_unit_scale(T)) rr[0] = (uint32_t) m0;
+        if constexpr (i8b_magic(T) && GU) rr[0] = __float_as_uint((float) m0);
+        else if constexpr (!i8_unit_scale(T)) rr[0] = (uint32_t) m0;
         if constexpr (i8_two_scales(T)) rr[SM::FS] = (uint32_t) m1;
         rr[2 * SM::FS] = __float_as_uint(base);
         if constexpr (i8_min_type(T)) rr[3 * SM::FS] = __float_as_uint(minv);
@@ -1210,6 +1223,19 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
                 const uint4 a1 = *(const uint4*) (Ab + e * I8B_LD + blk * 8 + 4);
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
+                    if constexpr (i8b_magic(T) && GU) {
+                        int s = ggml_cuda_dp4a((int) wv[i][0].x, (int) a0.x, I8B_MAGIC);
+                        s = ggml_cuda_dp4a((int) wv[i][0].y, (int) a0.y, s);
+                        s = ggml_cuda_dp4a((int) wv[i][0].z, (int) a0.z, s);
+                        s = ggml_cuda_dp4a((int) wv[i][0].w, (int) a0.w, s);
+                        s = ggml_cuda_dp4a((int) wv[i][1].x, (int) a1.x, s);
+                        s = ggml_cuda_dp4a((int) wv[i][1].y, (int) a1.y, s);
+                        s = ggml_cuda_dp4a((int) wv[i][1].z, (int) a1.z, s);
+                        s = ggml_cuda_dp4a((int) wv[i][1].w, (int) a1.w, s);
+                        const float sf = (__int_as_float(s) - 12582912.0f) * __uint_as_float(rc[i].x);
+                        acc[j][i] = fmaf(sf, __uint_as_float(rc[i].z) * ax, acc[j][i]);
+                        continue;
+                    }
                     int s0 = i8_dot0((int) wv[i][0].x, (int) a0.x);
                     s0 = ggml_cuda_dp4a((int) wv[i][0].y, (int) a0.y, s0);
                     s0 = ggml_cuda_dp4a((int) wv[i][0].z, (int) a0.z, s0);
