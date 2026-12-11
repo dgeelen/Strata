@@ -1164,8 +1164,24 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         rr[2 * SM::FS] = __float_as_uint(base);
         if constexpr (i8_min_type(T)) rr[3 * SM::FS] = __float_as_uint(minv);
     };
+    // A stage is a pair of 36-byte blocks, the thread's own at +0 or +36.  With the pair 8-byte aligned, the 40 bytes from the 8-byte boundary at
+    // or below the block hold it whole: five 8-byte loads, the same for every lane, instead of nine 4-byte ones (the activation loads were most
+    // of the kernel's lg_throttle stalls), reading only bytes of the pair.
+    const bool act8 = ((((uintptr_t) abase) | (uintptr_t) ((K / 32) * 36)) & 7u) == 0;
     auto load_a = [&](int st, uint32_t (&ar)[9]) {
         I8P p = abase + (size_t) st * 72 + a_vo;
+        if (act8) {
+            uint32_t w[10];
+#pragma unroll
+            for (int k = 0; k < 5; ++k) {
+                const uint2 v = i8_ld64(p - 4 * ba + 8 * k);
+                w[2 * k] = v.x;
+                w[2 * k + 1] = v.y;
+            }
+#pragma unroll
+            for (int k = 0; k < 9; ++k) ar[k] = ba ? w[k + 1] : w[k];
+            return;
+        }
 #pragma unroll
         for (int k = 0; k < 9; ++k) ar[k] = i8_ldw(p + 4 * k);
     };

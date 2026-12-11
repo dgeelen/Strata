@@ -549,7 +549,8 @@ void check_alignment(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std:
     ++g_run;
     Setup S(gu, dt, H, FF, 40, 8, 12, rng, s);
     const size_t span = S.slot * (size_t) S.n_blobs;
-    uint8_t* moved = dalloc<uint8_t>(span + 8);
+    const size_t act_bytes = (size_t) S.T * (size_t) (H / 32) * 36;
+    uint8_t* moved = dalloc<uint8_t>(std::max({span, act_bytes, S.scr_bytes}) + 8);
     int bad = 0, calls = 0;
     for (const int tm : {2, 3, 4, 8}) {
         set_env("STRATA_I8_TM", std::to_string(tm).c_str());
@@ -570,6 +571,24 @@ void check_alignment(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std:
         }
         ck(cudaMemcpyAsync(S.ptr, p.data(), p.size() * 8, cudaMemcpyHostToDevice, s), "ptr");
         ck(cudaStreamSynchronize(s), "ptr restore");
+        {   // the activation image at +4 bytes: tile 8 then loads it 4 bytes at a time
+            uint8_t* const xq8 = S.xq8;
+            ck(cudaMemsetAsync(moved, 0, act_bytes + 8, s), "memset");
+            ck(cudaMemcpyAsync(moved + 4, xq8, act_bytes, cudaMemcpyDeviceToDevice, s), "move x");
+            S.xq8 = moved + 4;
+            const auto got = S.result(true, 0x00, s);
+            S.xq8 = xq8;
+            ++calls;
+            if (hash_bits(got) != hash_bits(want)) { std::printf("  tm %d: activations at +4 bytes changed the bits  FAIL\n", tm); ++bad; }
+        }
+        {   // the scratch at +4 bytes: down then reads the image gate/up wrote there 4 bytes at a time
+            uint8_t* const scr = S.scr;
+            S.scr = moved + 4;
+            const auto got = S.result(true, 0x00, s);
+            S.scr = scr;
+            ++calls;
+            if (hash_bits(got) != hash_bits(want)) { std::printf("  tm %d: scratch at +4 bytes changed the bits  FAIL\n", tm); ++bad; }
+        }
     }
     cudaFree(moved);
     std::printf("%-8s/%-7s %5lld x %4lld  alignment, %d calls: %s\n", name_of(gu), name_of(dt), (long long) H, (long long) FF, calls, bad ? "FAIL" : "ok");
@@ -706,7 +725,7 @@ int main(int argc, char** argv) {
             ++g_fail;
         }
     }
-    // sixth wave: blobs that are only 2- or 4-byte aligned (check_alignment)
+    // sixth wave: blobs that are only 2- or 4-byte aligned, and an activation image and a scratch that are only 4-byte aligned (check_alignment)
     for (const auto& pr : std::vector<std::pair<int, int>>{{23, 23}, {23, 20}})
         check_alignment(pr.first, pr.second, 2048, 512, s, rng);
     // seventh wave: tile 8's exact float sums at their bound (check_magic_bound)
