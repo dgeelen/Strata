@@ -959,13 +959,22 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
     }
 }
 
-// ---------------------------------------------------------------- variant B (tile code 8): 128 weight rows x 128 entries, 4 rows x 16 entries per thread
+// ---------------------------------------------------------------- variant B (tile code 8): 128 weight rows x 128 entries, 4 rows x 16 or 8 entries per thread
 // Iteration 5.  Iteration 4 cut the instructions of the dot loop by a quarter and the 20K time by 3 %: the loop is limited by the shared-memory reads
 // (a b128 read takes 4 cycles of the LDS pipe whatever the lanes read; the 4 x 4 register tile needs 16 of them per 128 dots).  Here a lane owns 4 weight
-// rows (lane + 32 i: a wave covers 32 rows with full 16-byte reads) and a wave owns 16 entries, which every lane of the wave reads from the same address
-// (one request): 8 + 32 b128 reads per 512 dots instead of 4 x 16 = 64 (and half the scale reads).  The arithmetic per (row, entry) is the one of the
-// other tiles in the same order (so the output is bit-identical); the stage is 64 values (two sub-blocks) because 128 rows x 128 values would not fit.
-// Per stage: thread (row tid / 2, sub-block tid % 2) decodes one sub-block, thread (entry tid / 2, q8_1 block tid % 2) stages one activation block.
+// rows (lane + 32 i: a wave covers 32 rows with full 16-byte reads) and a wave owns 16 or 8 entries, which every lane of the wave reads from the same address
+// (one request): with 16 entries 8 + 32 b128 reads per 512 dots instead of 4 x 16 = 64 (and half the scale reads), with 8 entries 8 + 16 per 256.
+// The arithmetic per (row, entry) is the one of the other tiles in the same order (so the output is bit-identical); the stage is 64 values (two
+// sub-blocks) because 128 rows x 128 values would not fit.
+// i8b_nt() threads: 256 (8 waves of 16 entries) or, for IQ4_XS gate/up on CUDA, 512 (16 waves of 8 entries, so at most 128 registers a thread).  With 256
+// threads the kernel takes ~160 registers, one block an SM, and its stalls were latency ones (wait, long_scoreboard, barrier; Nsight Compute, GTX 1660 Ti),
+// which more waves can hide; two blocks of 256 would need 32 KB of shared memory each, one of 512 keeps the whole tile in its 52 KB.  The price is the shared-memory
+// reads per dot above (a weight read serves 8 entries, not 16): with 512 the LDS queue becomes the first stall (mio_throttle 0.08 -> 1.8).  IQ4_XS gate/up
+// was 3.8-4.8% faster in cycles (two runs; Qwen4's shape, 4,096 tokens), its down kernel the same, and the dense projections that borrow the down kernel 3-7% slower in
+// the engine (probably because they run many more stages), so only gate/up takes it.  The other types are not measured (the K-quants would spill at 128 registers).
+// Per stage, with 256 threads every thread loads both kinds; with 512 the first 256 load the weights and the other 256 the activations (lt = tid % 256), so no
+// thread holds both kinds of loaded registers.  Thread (row lt / 2, sub-block lt % 2) decodes one weight sub-block, thread (entry lt / 2, q8_1 block lt % 2)
+// stages one activation block.
 // Bank conflicts (32 banks of 4 bytes; a 16-byte access is served 8 lanes at a time, a 4-byte one a warp at a time):
 // - the per-row values (scale, second scale, base, min: I8B_NF arrays) and the activation scales are one word per row, so the dot loop's lanes read
 //   consecutive words.  A thread pair stores its two halves at the same row: the second half's array starts I8B_HS = 128 + 16 words in, 16 banks away.
@@ -984,6 +993,11 @@ constexpr int I8B_BM = 128, I8B_LD = 20, I8B_KS = 64, I8B_HS = 128 + 16, I8B_NF 
 __host__ __device__ constexpr bool i8b_magic(int) { return false; }
 #else
 __host__ __device__ constexpr bool i8b_magic(int t) { return t == 23; }
+#endif
+#if defined(__HIPCC__)
+__host__ __device__ constexpr int i8b_nt(int, bool) { return 256; }   // not measured on AMD
+#else
+__host__ __device__ constexpr int i8b_nt(int t, bool gu) { return t == 23 && gu ? 512 : 256; }
 #endif
 constexpr int I8B_MAGIC = 0x4B400000;
 __device__ __forceinline__ int i8b_row(int tid) {
@@ -1061,11 +1075,12 @@ __device__ __forceinline__ void i8_load_bp(I8P bp, int ib, uint32_t (&r)[I8NR<T>
 }
 
 template <int T, bool GU>
-__global__ void __launch_bounds__(I8_NT)
+__global__ void __launch_bounds__(i8b_nt(T, GU))
 i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
            const int32_t* __restrict__ tile_off, const int32_t* __restrict__ ent_idx, const block_q8_1* __restrict__ A,
            block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L, int bisect) {
     using SM = I8BSmem<T>;
+    constexpr int NT = i8b_nt(T, GU), EW = 16 * 256 / NT;   // EW: entries a wave
     extern __shared__ uint4 i8_dyn[];
     uint32_t* const smem = (uint32_t*) i8_dyn;
     uint32_t* const s_grid = smem;
@@ -1097,9 +1112,9 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
 
     if constexpr (i8_grid_words(T) > 4) {
         const uint32_t* src = i8_grid_src<T>();
-        for (int i = tid; i < i8_grid_words(T); i += I8_NT) s_grid[i] = src[i];
+        for (int i = tid; i < i8_grid_words(T); i += NT) s_grid[i] = src[i];
     }
-    if constexpr (i8_sign_type(T)) {
+    if constexpr (i8_sign_type(T)) if (NT == 256 || tid < 256) {   // 256 sign masks
         const uint32_t b = (uint32_t) tid;
         uint32_t sb = b;
         if constexpr (T != 21 && T != 22) sb = (b & 127u) | (((uint32_t) __popc(b & 127u) & 1u) << 7);
@@ -1120,14 +1135,17 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     if (tid < I8B_BM) s_src[tid] = (e_lo + tid < e_hi) ? (GU ? ent_idx[e_lo + tid] : e_lo + tid) : -1;
     __syncthreads();
 
+    // loader roles (uniform per wave): every thread both with 256 threads; with 512, threads 0..255 the weights, 256..511 the activations
+    const bool w_ld = NT == 256 || tid < 256, a_ld = NT == 256 || tid >= 256;
+    const int lt = NT == 256 ? tid : tid & 255;
     // weights: thread = (tile row wr, sub-block wp of the stage's two); the tile's rows 0..63 are gate features, 64..127 up features (GU), or 128 down rows
-    const int wr = i8b_row(tid), wp = tid & 1;
+    const int wr = i8b_row(lt), wp = lt & 1;
     size_t row_off;
     if constexpr (GU) row_off = (wr >= 64 ? L.up_off : (size_t) 0) + (size_t) (blockIdx.y * 64 + (wr & 63)) * wrb;
     else row_off = L.down_off + (size_t) (blockIdx.y * 128 + wr) * wrb;
     I8P const wrowb = blob + row_off;
     // activations: thread = (entry ea, q8_1 block ba of the stage's two)
-    const int ea = i8b_row(tid), ba = tid & 1;
+    const int ea = i8b_row(lt), ba = lt & 1;
     I8P const abase = I8_GPTR(A);
     uint32_t a_vo;
     {
@@ -1198,22 +1216,25 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         }
     };
 
-    float acc[16][4];
+    float acc[EW][4];
 #pragma unroll
-    for (int j = 0; j < 16; ++j)
+    for (int j = 0; j < EW; ++j)
 #pragma unroll
         for (int i = 0; i < 4; ++i) acc[j][i] = 0.0f;
 
     uint32_t wraw[I8NR<T>], ar[9];
-    load_w(0, wraw);
-    load_a(0, ar);
-    store_w(0, 0, wraw);
-    store_a(0, ar);
+    if (w_ld) load_w(0, wraw);
+    if (a_ld) load_a(0, ar);
+    if (w_ld) store_w(0, 0, wraw);
+    if (a_ld) store_a(0, ar);
     __syncthreads();
-    const int ebase = 16 * wave;
+    const int ebase = EW * wave;
     for (int st = 0; st < ns; ++st) {
         const int b = st & 1;
-        if (st + 1 < ns) { load_w(st + 1, wraw); load_a(st + 1, ar); }
+        if (st + 1 < ns) {
+            if (w_ld) load_w(st + 1, wraw);
+            if (a_ld) load_a(st + 1, ar);
+        }
         const uint32_t* const W = s_w + b * SM::SZ_W;
         const uint32_t* const Ab = s_a + b * SM::SZ_A;
         const uint32_t* const Rb = s_r + b * SM::SZ_R;
@@ -1231,7 +1252,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
                 wv[i][1] = *(const uint4*) (W + row * I8B_LD + blk * 8 + 4);
             }
 #pragma unroll
-            for (int j = 0; j < 16; ++j) {
+            for (int j = 0; j < EW; ++j) {
                 if (ebase + j < nv) {   // uniform per wave: no entry of this tile from here on otherwise
                 const int e = ebase + j;
                 const float ax = Db[blk * I8B_HS + e];
@@ -1277,7 +1298,10 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
                 }
             }}
         }
-        if (st + 1 < ns) { store_w(b ^ 1, st + 1, wraw); store_a(b ^ 1, ar); }
+        if (st + 1 < ns) {
+            if (w_ld) store_w(b ^ 1, st + 1, wraw);
+            if (a_ld) store_a(b ^ 1, ar);
+        }
         __syncthreads();
     }
 
@@ -1285,7 +1309,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         // lane = feature; thread rows i = 0, 1: gate features lane, lane + 32; i = 2, 3: up features of the same; the 32 lanes of a wave are one q8_1 block of H
         const int nb = (int) (L.n_ff / 32);
 #pragma unroll
-        for (int j = 0; j < 16; ++j) {
+        for (int j = 0; j < EW; ++j) {
             if (ebase + j < nv) {   // uniform
             const int e = e_lo + ebase + j;
 #pragma unroll
@@ -1303,7 +1327,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
             }}
     } else {
 #pragma unroll
-        for (int j = 0; j < 16; ++j) {
+        for (int j = 0; j < EW; ++j) {
             if (ebase + j < nv) {
             const int e = e_lo + ebase + j;
             float* o = out + (size_t) ent_idx[e] * L.n_embd + (size_t) blockIdx.y * 128 + lane;
@@ -1383,9 +1407,9 @@ void i8b_launch(const I8Args& a, cudaStream_t s) {
 #endif
     const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 64 : a.L.n_embd / 128));
     if constexpr (GU)
-        i8b_kernel<T, true><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L, a.bisect);
+        i8b_kernel<T, true><<<grid, i8b_nt(T, true), smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L, a.bisect);
     else
-        i8b_kernel<T, false><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L, a.bisect);
+        i8b_kernel<T, false><<<grid, i8b_nt(T, false), smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L, a.bisect);
     i8_note_launch(GU, 8, smem);
 }
 // shared memory of the instances of a gate/up and a down type for tile code tm (2, 3, 4: rows of 16 entries; 8: variant B), and the device's limit per block
