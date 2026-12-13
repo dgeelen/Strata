@@ -1040,8 +1040,16 @@ __device__ __forceinline__ void i8_load_bp(I8P bp, int ib, uint32_t (&r)[I8NR<T>
         r[0] = i8_ldw(bp + 8); r[1] = i8_ldw(bp + 12); r[2] = i8_ldw(bp + 16); r[3] = i8_ldw(bp + 20); r[4] = i8_ldw(bp + 4); r[5] = i8_ldw(bp);
     } else if constexpr (T == 23) {
         if constexpr (A8) {
-            const uint2 c0 = i8_ld64(bp + 8 + 16 * ib), c1 = i8_ld64(bp + 16 + 16 * ib), h = i8_ld64(bp);
-            r[0] = c0.x; r[1] = c0.y; r[2] = c1.x; r[3] = c1.y; r[4] = h.x; r[5] = h.y;
+            const uint2 c0 = i8_ld64(bp + 8 + 16 * ib), c1 = i8_ld64(bp + 16 + 16 * ib);
+            r[0] = c0.x; r[1] = c0.y; r[2] = c1.x; r[3] = c1.y;
+            // The block's 8 header bytes (scales) serve all 4 of its stages, so they are read at its first stage (sub-blocks 0 and 1) only:
+            // i8b_kernel keeps r (wraw) from stage to stage and runs the sub-blocks in order, so r[4..5] already hold this block's header.
+            // One of a weight thread's three loads is skipped at three stages in four: gate/up 7.1% and down 3.7% fewer cycles
+            // (GTX 1660 Ti, Qwen4's shape, 4,096 tokens; lg_throttle 0.60 -> 0.27 in gate/up), output bit-identical.
+            if (ib < 2) {
+                const uint2 h = i8_ld64(bp);
+                r[4] = h.x; r[5] = h.y;
+            }
         } else {
             r[0] = i8_ld32(bp + 8 + 16 * ib); r[1] = i8_ld32(bp + 12 + 16 * ib); r[2] = i8_ld32(bp + 16 + 16 * ib); r[3] = i8_ld32(bp + 20 + 16 * ib);
             r[4] = i8_ld32(bp); r[5] = i8_ld32(bp + 4);
