@@ -1000,6 +1000,19 @@ __host__ __device__ constexpr int i8b_nt(int, bool) { return 256; }   // not mea
 __host__ __device__ constexpr int i8b_nt(int t, bool gu) { return t == 23 && gu ? 512 : 256; }
 #endif
 constexpr int I8B_MAGIC = 0x4B400000;
+// Ping-pong (i8b_pp): in the plain order every wave starts the same work after each stage's barrier (the next stage's global loads, then
+// the dot loop's shared-memory reads and dp4a), so the waves queue for the same pipes (mio_throttle, the first stall, and barrier; Nsight
+// Compute, GTX 1660 Ti).  With ping-pong the odd waves run their stage the other way round: first they decode and store the next stage, from registers
+// loaded one stage earlier, then issue the loads of the stage after it, then run the dot loop, while the even waves load, run the dot loop
+// and store.  Both buffers stay legal: the buffer a stage stores into was last read in the stage before, which the barrier closed.  The
+// registers are the same (one stage of loaded data a thread).  Each half holds weight and activation loaders alike (waves 0-7 load the
+// weights at 512 threads, 8-15 the activations).  IQ4_XS gate/up only: 1.8-2.6% fewer cycles there (two runs; Qwen4's shape, 4,096
+// tokens), while its 256-thread down kernel, where every thread loads both kinds, ran 16.6% slower (171 registers instead of 162).
+#if defined(__HIPCC__)
+__host__ __device__ constexpr bool i8b_pp(int, bool) { return false; }   // not measured on AMD
+#else
+__host__ __device__ constexpr bool i8b_pp(int t, bool gu) { return t == 23 && gu; }
+#endif
 __device__ __forceinline__ int i8b_row(int tid) {
     const int k = tid >> 1;
     return (k & ~6) | ((k & 2) << 1) | ((k & 4) >> 1);
@@ -1235,11 +1248,25 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     if (a_ld) load_a(0, ar);
     if (w_ld) store_w(0, 0, wraw);
     if (a_ld) store_a(0, ar);
+    const bool late = i8b_pp(T, GU) && (wave & 1);   // ping-pong (i8b_pp): this wave stores a stage's data at the start of the stage before it
+    if (late && 1 < ns) {
+        if (w_ld) load_w(1, wraw);
+        if (a_ld) load_a(1, ar);
+    }
     __syncthreads();
     const int ebase = EW * wave;
     for (int st = 0; st < ns; ++st) {
         const int b = st & 1;
-        if (st + 1 < ns) {
+        if (late) {
+            if (st + 1 < ns) {
+                if (w_ld) store_w(b ^ 1, st + 1, wraw);
+                if (a_ld) store_a(b ^ 1, ar);
+            }
+            if (st + 2 < ns) {
+                if (w_ld) load_w(st + 2, wraw);
+                if (a_ld) load_a(st + 2, ar);
+            }
+        } else if (st + 1 < ns) {
             if (w_ld) load_w(st + 1, wraw);
             if (a_ld) load_a(st + 1, ar);
         }
@@ -1306,7 +1333,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
                 }
             }}
         }
-        if (st + 1 < ns) {
+        if (!late && st + 1 < ns) {
             if (w_ld) store_w(b ^ 1, st + 1, wraw);
             if (a_ld) store_a(b ^ 1, ar);
         }
