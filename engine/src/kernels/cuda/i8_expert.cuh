@@ -144,6 +144,18 @@ __device__ __forceinline__ int i8_dot0(int a, int b) {
     return ggml_cuda_dp4a(a, b, 0);
 #endif
 }
+// a 32-value sum times its sub-block scale.  __mul24 multiplies the low 24 bits of each operand, and both operands fit in signed 24 bits
+// (|s| <= 32 x 128 x 128 = 2^19, |m| < 2^16 for every format), so it and the 32-bit multiply give the same bits.  The product itself can
+// pass 2^23 (Q6_K: 32 x 32 x 127 x 128), so it is not exact as a float.  AMD has the 24-bit one as an instruction (v_mul_i32_i24); NVIDIA
+// has not, and __mul24 compiles there to two shifts (cutting each operand to 24 bits) and a 32-bit IMAD: in Q5_K's dense kernel the shifts
+// were 20% of the instructions (Nsight Compute, GTX 1660 Ti).
+__device__ __forceinline__ int i8_mul24(int s, int m) {
+#if defined(__HIPCC__)
+    return __mul24(s, m);
+#else
+    return s * m;
+#endif
+}
 
 // bytes of sub-block `ib` of the block at `bp` (the 256-value super-block, ib 0..7; Q2_0: the 64-value block, ib 0..1; IQ4_NL: the block)
 // The raw loads (32-bit words read at 2-byte alignment as one load, a 16-bit scale, byte pieces; nothing combined here) so that the first use of the
@@ -603,7 +615,7 @@ __device__ __forceinline__ int i8_row_t(const uint4 (&w)[2], const uint4& rc, co
         s1 = ggml_cuda_dp4a((int) w[1].y, (int) a1.y, s1);
         s1 = ggml_cuda_dp4a((int) w[1].z, (int) a1.z, s1);
         s1 = ggml_cuda_dp4a((int) w[1].w, (int) a1.w, s1);
-        return __mul24(s1, (int) rc.y) + __mul24(s0, (int) rc.x);
+        return i8_mul24(s1, (int) rc.y) + i8_mul24(s0, (int) rc.x);
     } else {
         s0 = ggml_cuda_dp4a((int) w[1].x, (int) a1.x, s0);
         s0 = ggml_cuda_dp4a((int) w[1].y, (int) a1.y, s0);
@@ -611,7 +623,7 @@ __device__ __forceinline__ int i8_row_t(const uint4 (&w)[2], const uint4& rc, co
         s0 = ggml_cuda_dp4a((int) w[1].w, (int) a1.w, s0);
         if constexpr (i8_unit_scale(T)) return s0;
         else if constexpr (i8_wide_scale(T)) return s0 * (int) rc.x;
-        else return __mul24(s0, (int) rc.x);
+        else return i8_mul24(s0, (int) rc.x);
     }
 }
 
@@ -855,7 +867,7 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
                         s1 = ggml_cuda_dp4a((int) wv[i][1].y, (int) a1.y, s1);
                         s1 = ggml_cuda_dp4a((int) wv[i][1].z, (int) a1.z, s1);
                         s1 = ggml_cuda_dp4a((int) wv[i][1].w, (int) a1.w, s1);
-                        t = __mul24(s1, (int) rc[i].y) + __mul24(s0, (int) rc[i].x);   // |s * m| < 8.0e6 < 2^23 for every format (IQ3_XXS: 32 x 62 x 127 x 31): exact; v_mul_i32_i24 + v_mad_i32_i24
+                        t = i8_mul24(s1, (int) rc[i].y) + i8_mul24(s0, (int) rc[i].x);   // |s * m| < 8.0e6 < 2^23 for every format (IQ3_XXS: 32 x 62 x 127 x 31): exact; v_mul_i32_i24 + v_mad_i32_i24
                     } else {
                         s0 = ggml_cuda_dp4a((int) wv[i][1].x, (int) a1.x, s0);
                         s0 = ggml_cuda_dp4a((int) wv[i][1].y, (int) a1.y, s0);
@@ -863,7 +875,7 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
                         s0 = ggml_cuda_dp4a((int) wv[i][1].w, (int) a1.w, s0);
                         if constexpr (i8_unit_scale(T)) t = s0;
                         else if constexpr (i8_wide_scale(T)) t = s0 * (int) rc[i].x;
-                        else t = __mul24(s0, (int) rc[i].x);
+                        else t = i8_mul24(s0, (int) rc[i].x);
                     }
                     acc[j][i] = fmaf((float) t, __uint_as_float(rc[i].z) * ax, acc[j][i]);
                     if constexpr (T == 10) {
@@ -1319,7 +1331,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
                         s1 = ggml_cuda_dp4a((int) wv[i][1].y, (int) a1.y, s1);
                         s1 = ggml_cuda_dp4a((int) wv[i][1].z, (int) a1.z, s1);
                         s1 = ggml_cuda_dp4a((int) wv[i][1].w, (int) a1.w, s1);
-                        t = __mul24(s1, (int) rc[i].y) + __mul24(s0, (int) rc[i].x);
+                        t = i8_mul24(s1, (int) rc[i].y) + i8_mul24(s0, (int) rc[i].x);
                     } else {
                         s0 = ggml_cuda_dp4a((int) wv[i][1].x, (int) a1.x, s0);
                         s0 = ggml_cuda_dp4a((int) wv[i][1].y, (int) a1.y, s0);
@@ -1327,7 +1339,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
                         s0 = ggml_cuda_dp4a((int) wv[i][1].w, (int) a1.w, s0);
                         if constexpr (i8_unit_scale(T)) t = s0;
                         else if constexpr (i8_wide_scale(T)) t = s0 * (int) rc[i].x;
-                        else t = __mul24(s0, (int) rc[i].x);
+                        else t = i8_mul24(s0, (int) rc[i].x);
                     }
                     acc[j][i] = fmaf((float) t, __uint_as_float(rc[i].z) * ax, acc[j][i]);
                     if constexpr (i8_min_type(T)) acc[j][i] = fmaf(__uint_as_float(rc[i].w), Sb[blk * I8B_HS + e], acc[j][i]);
