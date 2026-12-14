@@ -75,7 +75,8 @@ __host__ __device__ constexpr bool i8_d_type(int t) {
 // Third wave: the K-quants Q4_K (12), Q5_K (13), Q6_K (14) as gate/up and Q5_1 (7) as down.  Q4_K / Q5_K / Q5_1 have a per-32-value minimum: w = base * s * q + min, so
 // sum w x = d_x (base s sum(q a) + min sum(a)): the kernel keeps d_x * sum(a) of every activation block in shared memory (s_as, summed with dp4a when the block is staged) and
 // the decode puts the float `min` (-dmin * m, or + m for Q5_1) in the fourth word of the scale record: one fma more per (row, entry, sub-block).  Q2_K (10) reuses that shared
-// word to pack two signed 16-value activation sums (int16x2).  Q6_K has two int8 scales per 32 values and no minimum (the two-scale form).  These formats run on the tile-2..4 kernels only (no tile 8).
+// word to pack two signed 16-value activation sums (int16x2).  Q6_K has two int8 scales per 32 values and no minimum (the two-scale form).  The experts run these formats on the
+// tile-2..4 kernels only (i8_tile8_allowed); i8b_kernel decodes them too, Q2_K and Q3_K apart, tested on it for Q5_K only, the one of them native_dense_i8 puts there.
 __host__ __device__ constexpr bool i8_min_type(int t) { return t == 10 || t == 12 || t == 13 || t == 7; }
 // raw words one thread loads for a sub-block, and the packed words the decode reads (Q8_0: the 8 code words and the scale)
 template <int T> constexpr int I8NR = T == 8 ? 9 : T == 10 ? 10 : T == 11 ? 19 : T == 12 ? 12 : T == 13 ? 20 : T == 14 ? 18 : 6;

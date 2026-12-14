@@ -9047,9 +9047,11 @@ bool native_dense_i8(int ggml_type, const void* W, int64_t N, int64_t K, const u
     else
         i8_quantize_16_kernel<false><<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(X, (long long) ldx, (long long) K, xq, n);
     i8_dense_records_kernel<<<(unsigned) ((T + 255) / 256), 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, W, (int) T);
-    // the tile as native_expert_i8 picks it for one group of T entries, lowered until it fits the device's shared memory
+    // the tile as native_expert_i8 picks it for one group of T entries, lowered until it fits the device's shared memory.  Q5_K also takes tile 8 here:
+    // in an IQ4_XS GGUF of Qwen4-35B-A3B it is the type of the GDN qkv and gate projections, the largest dense GEMMs of a prompt, and on the 128 x 128 tile
+    // those ran ~16% faster (GTX 1660 Ti, 2.1k and 8.3k-token prompts).  The experts keep i8_tile8_allowed: Q5_K experts on tile 8 were not measured.
     const bool b_ok = N % 128 == 0 && K % 64 == 0;
-    int tm = (T >= 96 && b_ok && i8_tile8_allowed(ggml_type, ggml_type, false)) ? 8 : (int) std::max<int64_t>(2, std::min<int64_t>(4, (T + 8) / 16));
+    int tm = (T >= 96 && b_ok && (i8_tile8_allowed(ggml_type, ggml_type, false) || ggml_type == 13)) ? 8 : (int) std::max<int64_t>(2, std::min<int64_t>(4, (T + 8) / 16));
     const size_t limit = i8_smem_limit();
     while (tm > 2 && i8_down_smem_bytes(ggml_type, tm) > limit) tm = tm == 8 ? 4 : tm - 1;
     const int bm = tm == 8 ? 128 : 16 * tm;

@@ -129,7 +129,8 @@ int native_expert_i8_few_rows_limit() noexcept;
 /// lets `native_expert_i8` use, in bytes (the device's opt-in attribute, 48 KB where it reports less; STRATA_I8_SMEM_LIMIT can lower it).
 size_t native_expert_i8_smem_limit() noexcept;
 /// What the last `native_expert_i8` call asked its two launches for: the tile code, the dynamic shared memory passed as each launch's third argument, and each
-/// launch's own status (cudaPeekAtLastError right after it, 0 = accepted).
+/// launch's own status (cudaPeekAtLastError right after it, 0 = accepted).  A `native_dense_i8` call is one down launch: it sets the tile and the down fields
+/// and leaves the gate/up fields as they were.
 struct NativeExpertI8Launch {
     int tile;
     size_t gu_bytes, down_bytes;

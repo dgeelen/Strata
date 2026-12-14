@@ -6,7 +6,8 @@
 // The activations are quantized per 32 values to int8 inside the call, so the two agree to the int8 error (relative RMS checked below 1e-2;
 // about 3e-3 measured).  Per covered call: the call says it ran, every written value is finite, rows past T keep their NaN pattern, and a second
 // run gives the same bits.  Formats: IQ4_XS, Q5_K, Q6_K, Q8_0, IQ4_NL (the dense types of the GGUF packs) and Q5_0, Q5_1, Q2_0 (the other types it takes); shapes of Qwen4-35B-A3B's
-// projections, one token, a strided X, a T past one tile.  Not covered (false, nothing written): N not a multiple of 64, K not a multiple of 128,
+// projections, one token, a strided X, a T past one tile.  The tile: a projection of 96 tokens or more, N a multiple of 128 and K of 64, runs on the
+// 128 x 128 tile (native_expert_i8_last_launch's tile 8) in the formats of the GGUF packs' large projections, Q5_K (the GDN qkv and gate) included.  Not covered (false, nothing written): N not a multiple of 64, K not a multiple of 128,
 // a K that splits a super-block, Q4_K, a type the kernel has no decoder for.
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -16,6 +17,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -122,6 +124,34 @@ void check(const Fmt& f, int64_t T, int64_t N, int64_t K, int64_t ldx, std::mt19
     cudaFree(W); cudaFree(X); cudaFree(Wf); cudaFree(Y); cudaFree(scr);
 }
 
+// Tile 8 takes up to ~53 KB of shared memory a block (Q5_K, with its activation sums); a device that allows less (48 KB on Pascal) or a lowered
+// STRATA_I8_SMEM_LIMIT makes the call fall back to a smaller tile, which this check does not judge.
+constexpr size_t kTile8Smem = 56 * 1024;
+
+void check_tile(const Fmt& f, cudaStream_t s) {
+    const int64_t T = 200, N = 2048, K = 2048;
+    if (k::native_expert_i8_smem_limit() < kTile8Smem) {
+        std::printf("tile: %-7s skipped: the device allows %zu bytes of shared memory a block\n", f.name, k::native_expert_i8_smem_limit());
+        return;
+    }
+    void *W = nullptr, *scr = nullptr;
+    uint16_t* X = nullptr;
+    float* Y = nullptr;
+    ck(cudaMalloc(&W, (size_t) (N * K / f.block_vals) * (size_t) f.block_bytes), "W");
+    ck(cudaMalloc((void**) &X, (size_t) (T * K) * 2), "X");
+    ck(cudaMalloc((void**) &Y, (size_t) (T * N) * 4), "Y");
+    ck(cudaMalloc(&scr, k::native_dense_i8_scratch_bytes(T, K)), "scratch");
+    ck(cudaMemset(W, 0, (size_t) (N * K / f.block_vals) * (size_t) f.block_bytes), "W");
+    ck(cudaMemset(X, 0, (size_t) (T * K) * 2), "X");
+    const bool ran = k::native_dense_i8(f.type, W, N, K, X, K, Y, T, scr, s);
+    ck(cudaStreamSynchronize(s), "tile run");
+    const auto la = k::native_expert_i8_last_launch();
+    const bool fail = !ran || la.tile != 8 || la.down_err != 0;
+    std::printf("tile: %-7s T %lld N %lld K %lld: tile %d (want 8)%s\n", f.name, (long long) T, (long long) N, (long long) K, la.tile, fail ? "  FAIL" : "");
+    g_fail += fail;
+    cudaFree(W); cudaFree(X); cudaFree(Y); cudaFree(scr);
+}
+
 void check_refused(int type, int64_t N, int64_t K, const char* why, cudaStream_t s) {
     const int64_t T = 8;
     float* Y = nullptr;
@@ -156,12 +186,19 @@ int main() {
     cudaStream_t s;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
     std::mt19937 rng(20261209);
+#ifdef _WIN32
+    _putenv_s("STRATA_I8_SMEM_LIMIT", "0");   // the device's own limit: check_tile judges the tile it allows
+#else
+    setenv("STRATA_I8_SMEM_LIMIT", "0", 1);
+#endif
     for (const Fmt& f : kFmts) {
         check(f, 200, 2048, 2048, 2048, rng, s);   // a GDN / attention projection's shape, two tiles of rows
         check(f, 1, 512, 4096, 4096, rng, s);      // one token
         check(f, 37, 4096, 512, 512 + 64, rng, s); // a strided X, a part tile
     }
     check(kFmts[0], 130, 8192, 2048, 2048, rng, s);   // the GDN qkv's width
+    for (const Fmt& f : kFmts)
+        if (f.type == 23 || f.type == 13 || f.type == 8) check_tile(f, s);   // IQ4_XS, Q5_K, Q8_0: the packs' large projections
     check_refused(23, 2048 + 32, 2048, "N not a multiple of 64", s);
     check_refused(8, 2048, 2048 + 32, "K not a multiple of 128", s);
     check_refused(23, 2048, 2048 + 128, "K splits a 256-value super-block", s);
