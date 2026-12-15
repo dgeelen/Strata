@@ -152,8 +152,8 @@ void check_tile(const Fmt& f, cudaStream_t s) {
     cudaFree(W); cudaFree(X); cudaFree(Y); cudaFree(scr);
 }
 
-// The same weights at other addresses give the same bits: the wide loads of i8_load_bp need 8-byte (IQ4_XS) or 16-byte (Q5_K) aligned blocks, and an
-// offset of 4 or 8 bytes makes the kernel take its narrower loads instead.
+// The same weights at other addresses give the same bits: i8b_kernel's wide loads need the blocks (IQ4_XS: 8 bytes, Q5_K: 16) or the rows
+// (Q8_0: 8 bytes) aligned, and an offset of 4 or 8 bytes makes the kernel take its narrower loads where they are not.
 void check_weight_offsets(const Fmt& f, std::mt19937& rng, cudaStream_t s) {
     const int64_t T = 200, N = 2048, K = 1024;   // tile 8 (T >= 96), 4 super-blocks a row
     if (k::native_expert_i8_smem_limit() < kTile8Smem) {
@@ -296,7 +296,7 @@ int main() {
     for (const Fmt& f : kFmts)
         if (f.type == 23 || f.type == 13 || f.type == 8) check_tile(f, s);   // IQ4_XS, Q5_K, Q8_0: the packs' large projections
     for (const Fmt& f : kFmts)
-        if (f.type == 23 || f.type == 13) check_weight_offsets(f, rng, s);
+        if (f.type == 23 || f.type == 13 || f.type == 8) check_weight_offsets(f, rng, s);
     check_q5k_exact(rng, s);
     check_refused(23, 2048 + 32, 2048, "N not a multiple of 64", s);
     check_refused(8, 2048, 2048 + 32, "K not a multiple of 128", s);
