@@ -1038,6 +1038,11 @@ __host__ __device__ constexpr bool i8b_late_sel(int) { return false; }   // not 
 #else
 __host__ __device__ constexpr bool i8b_late_sel(int t) { return t == 13; }
 #endif
+// the first array when it has the size asked for (N), else the second: a type whose loads keep its raw words as they are, and Q8_0's, which do not
+template <int N>
+__device__ __forceinline__ const uint32_t (&i8b_raw(const uint32_t (&a)[N], const uint32_t (&)[N]))[N] { return a; }
+template <int N, int M>
+__device__ __forceinline__ const uint32_t (&i8b_raw(const uint32_t (&)[M], const uint32_t (&b)[N]))[N] { return b; }
 __device__ __forceinline__ int i8b_row(int tid) {
     const int k = tid >> 1;
     return (k & ~6) | ((k & 2) << 1) | ((k & 4) >> 1);
@@ -1214,20 +1219,65 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     }
 
     // every block of the tile aligned for the wide loads of i8_load_bp (uniform: the blob, the halves and the row stride; IQ4_XS's 136-byte blocks
-    // keep 8 bytes from block to block, Q5_K's 176-byte ones 16)
-    const bool al = (T == 23 || T == 13) &&
+    // keep 8 bytes from block to block, Q5_K's 176-byte ones 16; Q8_0's 34-byte blocks: load_w)
+    const bool al = (T == 23 || T == 13 || T == 8) &&
                     ((((uintptr_t) blob) | (uintptr_t) L.up_off | (uintptr_t) L.down_off | (uintptr_t) wrb) & (T == 13 ? 15u : 7u)) == 0;
-    auto load_w = [&](int st, uint32_t (&r)[I8NR<T>]) {
-        const int sb = 2 * st + wp;
-        int bi, ib;
-        if constexpr (i8_block_vals(T) == 256) { bi = sb >> 3; ib = sb & 7; }
-        else if constexpr (i8_block_vals(T) == 64) { bi = sb >> 1; ib = sb & 1; }
-        else { bi = sb; ib = 0; }
-        I8P const bp = wrowb + (size_t) bi * i8_block_bytes(T);
-        if (al) i8_load_bp<T, true>(bp, ib, r);
-        else i8_load_bp<T>(bp, ib, r);
+    auto q8_at = [&](int st) { return (4 * (st & 1) + 2 * wp) & 7; };   // Q8_0: bytes from the 8-byte boundary to the thread's block
+    constexpr int NRW = T == 8 ? 10 : I8NR<T>;   // raw weight words a thread keeps from load_w to store_w
+    auto load_w = [&](int st, uint32_t (&r)[NRW]) {
+        if constexpr (T == 8) {
+            // Q8_0's blocks are 34 bytes (scale, 32 codes), so a stage's two start 0 or 4 (wp 0) and 2 or 6 (wp 1) bytes past an 8-byte boundary:
+            // the 40 bytes from that boundary hold the block whole, five 8-byte loads instead of seventeen 2-byte ones.  They stay inside the row:
+            // its stride is a multiple of 8 (al), so it has an even number of stages, and its last block starts 6 past a boundary.
+            // store_w picks the block out of them (q8_pick), after the dot loop.
+            I8P const bp = wrowb + (size_t) st * 68 + wp * 34;
+            if (al) {
+                I8P const p = bp - q8_at(st);
+#pragma unroll
+                for (int k = 0; k < 5; ++k) {
+                    const uint2 v = i8_ld64(p + 8 * k);
+                    r[2 * k] = v.x;
+                    r[2 * k + 1] = v.y;
+                }
+            } else {
+                uint32_t n[I8NR<T>];
+                i8_load_bp<T>(bp, 0, n);
+#pragma unroll
+                for (int k = 0; k < I8NR<T>; ++k) r[k] = n[k];
+            }
+            return;
+        } else {
+            const int sb = 2 * st + wp;
+            int bi, ib;
+            if constexpr (i8_block_vals(T) == 256) { bi = sb >> 3; ib = sb & 7; }
+            else if constexpr (i8_block_vals(T) == 64) { bi = sb >> 1; ib = sb & 1; }
+            else { bi = sb; ib = 0; }
+            I8P const bp = wrowb + (size_t) bi * i8_block_bytes(T);
+            if (al) i8_load_bp<T, true>(bp, ib, r);
+            else i8_load_bp<T>(bp, ib, r);
+        }
     };
-    auto store_w = [&](int b, int st, const uint32_t (&r)[I8NR<T>]) {
+    // the raw words of i8_load_bp<8> (8 of codes, the scale) out of load_w's ten
+    auto q8_pick = [&](int st, const uint32_t (&w)[NRW], uint32_t (&r)[I8NR<T>]) {
+        if constexpr (T == 8) {
+            if (!al) {
+#pragma unroll
+                for (int k = 0; k < I8NR<T>; ++k) r[k] = w[k];
+                return;
+            }
+            const bool hi = (q8_at(st) & 4) != 0;   // the block starts in the second word
+            uint32_t v[9];
+#pragma unroll
+            for (int k = 0; k < 9; ++k) v[k] = hi ? w[k + 1] : w[k];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) r[k] = wp ? v[k + 1] : __funnelshift_r(v[k], v[k + 1], 16);   // scale in the high / low half of v[0]
+            r[8] = wp ? v[0] >> 16 : v[0] & 0xffffu;
+        }
+    };
+    auto store_w = [&](int b, int st, const uint32_t (&rw)[NRW]) {
+        uint32_t rq[I8NR<T>];
+        if constexpr (T == 8) q8_pick(st, rw, rq);
+        const uint32_t (&r)[I8NR<T>] = i8b_raw<I8NR<T>>(rw, rq);
         uint32_t q[8], w[I8NW<T>];
         int m0, m1;
         float base, minv = 0.0f;
@@ -1298,7 +1348,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
 #pragma unroll
         for (int i = 0; i < 4; ++i) acc[j][i] = 0.0f;
 
-    uint32_t wraw[I8NR<T>], ar[NA];
+    uint32_t wraw[NRW], ar[NA];
     if (w_ld) load_w(0, wraw);
     if (a_ld) load_a(0, ar);
     if (w_ld) store_w(0, 0, wraw);

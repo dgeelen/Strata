@@ -726,7 +726,7 @@ int main(int argc, char** argv) {
         }
     }
     // sixth wave: blobs that are only 2- or 4-byte aligned, and an activation image and a scratch that are only 4-byte aligned (check_alignment)
-    for (const auto& pr : std::vector<std::pair<int, int>>{{23, 23}, {23, 20}})
+    for (const auto& pr : std::vector<std::pair<int, int>>{{23, 23}, {23, 20}, {8, 8}})
         check_alignment(pr.first, pr.second, 2048, 512, s, rng);
     // seventh wave: tile 8's exact float sums at their bound (check_magic_bound)
     check_magic_bound(2048, 512, s, rng);
