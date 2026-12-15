@@ -1032,11 +1032,11 @@ __host__ __device__ constexpr bool i8b_pp(int t, bool gu) { return t == 23 && gu
 #endif
 // Where a thread's nine activation words are picked out of the ten that the wide loads bring (i8b_kernel's load_a): straight after the loads, or (late)
 // only when the stage's data is stored, after the dot loop, so that nothing waits for the loads before it.  Late took 2% of the cycles off Q5_K's
-// down kernel (GTX 1660 Ti, Qwen4's GDN qkv, 2,048 tokens) and made IQ4_XS's slower, hence Q5_K only.
+// down kernel (GTX 1660 Ti, Qwen4's GDN qkv, 2,048 tokens), 5-7% off Q8_0's (Qwen4's hyper-connection down / up) and made IQ4_XS's slower.
 #if defined(__HIPCC__)
 __host__ __device__ constexpr bool i8b_late_sel(int) { return false; }   // not measured on AMD
 #else
-__host__ __device__ constexpr bool i8b_late_sel(int t) { return t == 13; }
+__host__ __device__ constexpr bool i8b_late_sel(int t) { return t == 13 || t == 8; }
 #endif
 // the first array when it has the size asked for (N), else the second: a type whose loads keep its raw words as they are, and Q8_0's, which do not
 template <int N>
