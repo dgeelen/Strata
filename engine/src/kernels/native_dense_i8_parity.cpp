@@ -152,6 +152,43 @@ void check_tile(const Fmt& f, cudaStream_t s) {
     cudaFree(W); cudaFree(X); cudaFree(Y); cudaFree(scr);
 }
 
+// The same weights at other addresses give the same bits: the wide loads of i8_load_bp need 8-byte (IQ4_XS) or 16-byte (Q5_K) aligned blocks, and an
+// offset of 4 or 8 bytes makes the kernel take its narrower loads instead.
+void check_weight_offsets(const Fmt& f, std::mt19937& rng, cudaStream_t s) {
+    const int64_t T = 200, N = 2048, K = 1024;   // tile 8 (T >= 96), 4 super-blocks a row
+    if (k::native_expert_i8_smem_limit() < kTile8Smem) {
+        std::printf("offset: %-7s skipped: not enough shared memory for tile 8\n", f.name);
+        return;
+    }
+    const auto wh = random_blocks(f, N, K, rng);
+    std::vector<__half> xh((size_t) (T * K));
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (auto& v : xh) v = __float2half(2.0f * nd(rng));
+    uint8_t* W = nullptr;
+    uint16_t* X = nullptr;
+    float* Y = nullptr;
+    void* scr = nullptr;
+    ck(cudaMalloc((void**) &W, wh.size() + 16), "W");
+    ck(cudaMalloc((void**) &X, xh.size() * 2), "X");
+    ck(cudaMalloc((void**) &Y, (size_t) (T * N) * 4), "Y");
+    ck(cudaMalloc(&scr, k::native_dense_i8_scratch_bytes(T, K)), "scratch");
+    ck(cudaMemcpy(X, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice), "X copy");
+    std::vector<float> y0((size_t) (T * N)), y(y0.size());
+    for (const int off : {0, 4, 8}) {
+        ck(cudaMemcpy(W + off, wh.data(), wh.size(), cudaMemcpyHostToDevice), "W copy");
+        ck(cudaMemset(Y, 0xff, y.size() * 4), "Y NaN");
+        ck(cudaDeviceSynchronize(), "inputs in place");   // as in check()
+        const bool ran = k::native_dense_i8(f.type, W + off, N, K, X, K, Y, T, scr, s) && k::native_expert_i8_last_launch().tile == 8;
+        ck(cudaStreamSynchronize(s), "offset run");
+        ck(cudaMemcpy((off ? y : y0).data(), Y, y.size() * 4, cudaMemcpyDeviceToHost), "Y back");
+        if (!off && ran) continue;
+        const bool fail = !ran || std::memcmp(y.data(), y0.data(), y.size() * 4) != 0;
+        std::printf("offset: %-7s weights at +%d: %s\n", f.name, off, !ran ? "not run on tile 8  FAIL" : fail ? "other bits  FAIL" : "ok");
+        g_fail += fail;
+    }
+    cudaFree(W); cudaFree(X); cudaFree(Y); cudaFree(scr);
+}
+
 void check_refused(int type, int64_t N, int64_t K, const char* why, cudaStream_t s) {
     const int64_t T = 8;
     float* Y = nullptr;
@@ -199,6 +236,8 @@ int main() {
     check(kFmts[0], 130, 8192, 2048, 2048, rng, s);   // the GDN qkv's width
     for (const Fmt& f : kFmts)
         if (f.type == 23 || f.type == 13 || f.type == 8) check_tile(f, s);   // IQ4_XS, Q5_K, Q8_0: the packs' large projections
+    for (const Fmt& f : kFmts)
+        if (f.type == 23 || f.type == 13) check_weight_offsets(f, rng, s);
     check_refused(23, 2048 + 32, 2048, "N not a multiple of 64", s);
     check_refused(8, 2048, 2048 + 32, "K not a multiple of 128", s);
     check_refused(23, 2048, 2048 + 128, "K splits a 256-value super-block", s);
