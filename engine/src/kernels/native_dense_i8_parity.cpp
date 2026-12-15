@@ -189,6 +189,65 @@ void check_weight_offsets(const Fmt& f, std::mt19937& rng, cudaStream_t s) {
     cudaFree(W); cudaFree(X); cudaFree(Y); cudaFree(scr);
 }
 
+// Q5_K on tile 8, bit for bit: every token has codes in one 32-value sub-block only, and all scales are powers of two, so each product is an integer
+// below 2^24 times a power of two and every float step is exact.  The result must equal plain integer arithmetic on the block's bytes.  Rows 0..3
+// (all bytes 0xff: code 31, scale 63, minimum 63) and tokens 0..15 (all activations 127) are the largest sums the format can give.
+void check_q5k_exact(std::mt19937& rng, cudaStream_t s) {
+    const int64_t T = 256, N = 128, K = 512;
+    if (k::native_expert_i8_smem_limit() < kTile8Smem) { std::printf("exact: Q5_K skipped: not enough shared memory for tile 8\n"); return; }
+    const int64_t blocks = K / 256, subs = K / 32;
+    std::vector<uint8_t> wh((size_t) (N * blocks * 176));
+    for (auto& b : wh) b = (uint8_t) (rng() & 0xff);
+    std::fill(wh.begin(), wh.begin() + (size_t) (4 * blocks * 176), (uint8_t) 0xff);
+    const uint16_t p4 = 0x2c00;   // 2^-4 as fp16: the block's scale and the scale of its minimums
+    for (size_t b = 0; b < (size_t) (N * blocks); ++b) { std::memcpy(&wh[b * 176], &p4, 2); std::memcpy(&wh[b * 176 + 2], &p4, 2); }
+    std::vector<int> a((size_t) (T * 32));
+    std::vector<__half> xh((size_t) (T * K), __float2half(0.0f));
+    for (int64_t t = 0; t < T; ++t)
+        for (int64_t i = 0; i < 32; ++i) {
+            const int v = t < 16 || i == 0 ? 127 : (int) (rng() % 255) - 127;   // one 127 a sub-block makes the quantizer's scale exactly 2^-7
+            a[(size_t) (t * 32 + i)] = v;
+            xh[(size_t) (t * K + (t % subs) * 32 + i)] = __float2half((float) v / 128.0f);
+        }
+    void *W = nullptr, *scr = nullptr;
+    uint16_t* X = nullptr;
+    float* Y = nullptr;
+    ck(cudaMalloc(&W, wh.size()), "W");
+    ck(cudaMalloc((void**) &X, xh.size() * 2), "X");
+    ck(cudaMalloc((void**) &Y, (size_t) (T * N) * 4), "Y");
+    ck(cudaMalloc(&scr, k::native_dense_i8_scratch_bytes(T, K)), "scratch");
+    ck(cudaMemcpy(W, wh.data(), wh.size(), cudaMemcpyHostToDevice), "W copy");
+    ck(cudaMemcpy(X, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice), "X copy");
+    ck(cudaDeviceSynchronize(), "inputs in place");   // as in check()
+    const bool ran = k::native_dense_i8(13, W, N, K, X, K, Y, T, scr, s);
+    const int tile = k::native_expert_i8_last_launch().tile;
+    ck(cudaStreamSynchronize(s), "exact run");
+    std::vector<float> y((size_t) (T * N));
+    ck(cudaMemcpy(y.data(), Y, y.size() * 4, cudaMemcpyDeviceToHost), "Y back");
+    long long bad = 0;
+    for (int64_t t = 0; t < T; ++t)
+        for (int64_t n = 0; n < N; ++n) {
+            const int64_t sub = t % subs;
+            const int ib = (int) (sub % 8);
+            const uint8_t* const b = &wh[(size_t) ((n * blocks + sub / 8) * 176)];
+            const uint8_t* const sb = b + 4;   // 12 bytes: 6-bit scales and minimums, ggml's get_scale_min_k4
+            const int sc = ib < 4 ? sb[ib] & 63 : (sb[ib + 4] & 15) | ((sb[ib - 4] >> 6) << 4);
+            const int mn = ib < 4 ? sb[ib + 4] & 63 : (sb[ib + 4] >> 4) | ((sb[ib] >> 6) << 4);
+            long long qa = 0, sa = 0;
+            for (int i = 0; i < 32; ++i) {
+                const int code = ((b[48 + 32 * (ib / 2) + i] >> (4 * (ib & 1))) & 15) | (((b[16 + i] >> ib) & 1) << 4);
+                qa += code * a[(size_t) (t * 32 + i)];
+                sa += a[(size_t) (t * 32 + i)];
+            }
+            const float want = (float) ((double) (sc * qa - mn * sa) / 2048.0);   // 2^-4 x 2^-7
+            if (y[(size_t) (t * N + n)] != want) ++bad;
+        }
+    const bool fail = !ran || tile != 8 || bad != 0;
+    std::printf("exact: Q5_K tile %d (want 8): %lld of %lld values differ from integer arithmetic%s\n", tile, bad, (long long) (T * N), fail ? "  FAIL" : "");
+    g_fail += fail;
+    cudaFree(W); cudaFree(X); cudaFree(Y); cudaFree(scr);
+}
+
 void check_refused(int type, int64_t N, int64_t K, const char* why, cudaStream_t s) {
     const int64_t T = 8;
     float* Y = nullptr;
@@ -238,6 +297,7 @@ int main() {
         if (f.type == 23 || f.type == 13 || f.type == 8) check_tile(f, s);   // IQ4_XS, Q5_K, Q8_0: the packs' large projections
     for (const Fmt& f : kFmts)
         if (f.type == 23 || f.type == 13) check_weight_offsets(f, rng, s);
+    check_q5k_exact(rng, s);
     check_refused(23, 2048 + 32, 2048, "N not a multiple of 64", s);
     check_refused(8, 2048, 2048 + 32, "K not a multiple of 128", s);
     check_refused(23, 2048, 2048 + 128, "K splits a 256-value super-block", s);
