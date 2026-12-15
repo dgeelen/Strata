@@ -1028,6 +1028,14 @@ __host__ __device__ constexpr bool i8b_pp(int, bool) { return false; }   // not 
 #else
 __host__ __device__ constexpr bool i8b_pp(int t, bool gu) { return t == 23 && gu; }
 #endif
+// Where a thread's nine activation words are picked out of the ten that the wide loads bring (i8b_kernel's load_a): straight after the loads, or (late)
+// only when the stage's data is stored, after the dot loop, so that nothing waits for the loads before it.  Late took 2% of the cycles off Q5_K's
+// down kernel (GTX 1660 Ti, Qwen4's GDN qkv, 2,048 tokens) and made IQ4_XS's slower, hence Q5_K only.
+#if defined(__HIPCC__)
+__host__ __device__ constexpr bool i8b_late_sel(int) { return false; }   // not measured on AMD
+#else
+__host__ __device__ constexpr bool i8b_late_sel(int t) { return t == 13; }
+#endif
 __device__ __forceinline__ int i8b_row(int tid) {
     const int k = tid >> 1;
     return (k & ~6) | ((k & 2) << 1) | ((k & 4) >> 1);
@@ -1238,7 +1246,8 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     // or below the block hold it whole: five 8-byte loads, the same for every lane, instead of nine 4-byte ones (the activation loads were most
     // of the kernel's lg_throttle stalls), reading only bytes of the pair.
     const bool act8 = ((((uintptr_t) abase) | (uintptr_t) ((K / 32) * 36)) & 7u) == 0;
-    auto load_a = [&](int st, uint32_t (&ar)[9]) {
+    constexpr int NA = i8b_late_sel(T) ? 10 : 9;   // words a thread keeps from load_a to store_a
+    auto load_a = [&](int st, uint32_t (&ar)[NA]) {
         I8P p = abase + (size_t) st * 72 + a_vo;
         if (act8) {
             uint32_t w[10];
@@ -1248,14 +1257,19 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
                 w[2 * k] = v.x;
                 w[2 * k + 1] = v.y;
             }
+            if constexpr (i8b_late_sel(T)) {
 #pragma unroll
-            for (int k = 0; k < 9; ++k) ar[k] = ba ? w[k + 1] : w[k];
+                for (int k = 0; k < 10; ++k) ar[k] = w[k];
+            } else {
+#pragma unroll
+                for (int k = 0; k < 9; ++k) ar[k] = ba ? w[k + 1] : w[k];
+            }
             return;
         }
 #pragma unroll
         for (int k = 0; k < 9; ++k) ar[k] = i8_ldw(p + 4 * k);
     };
-    auto store_a = [&](int b, const uint32_t (&ar)[9]) {
+    auto put_a = [&](int b, const uint32_t (&ar)[9]) {
         uint4* d = (uint4*) (s_a + b * SM::SZ_A + ea * I8B_LD + ba * 8);
         d[0] = make_uint4(ar[1], ar[2], ar[3], ar[4]);
         d[1] = make_uint4(ar[5], ar[6], ar[7], ar[8]);
@@ -1267,6 +1281,14 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
             s_as[b * SM::SZ_D + ba * I8B_HS + ea] = __uint_as_float(ar[0]) * (float) sum;
         }
     };
+    auto store_a = [&](int b, const uint32_t (&ar)[NA]) {
+        if constexpr (i8b_late_sel(T)) {
+            uint32_t w[9];
+#pragma unroll
+            for (int k = 0; k < 9; ++k) w[k] = act8 && ba ? ar[k + 1] : ar[k];
+            put_a(b, w);
+        } else put_a(b, ar);
+    };
 
     float acc[EW][4];
 #pragma unroll
@@ -1274,7 +1296,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
 #pragma unroll
         for (int i = 0; i < 4; ++i) acc[j][i] = 0.0f;
 
-    uint32_t wraw[I8NR<T>], ar[9];
+    uint32_t wraw[I8NR<T>], ar[NA];
     if (w_ld) load_w(0, wraw);
     if (a_ld) load_a(0, ar);
     if (w_ld) store_w(0, 0, wraw);
