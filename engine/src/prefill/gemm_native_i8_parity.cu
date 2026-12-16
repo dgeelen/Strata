@@ -1,4 +1,4 @@
-// src/prefill/gemm_native_i8_parity.cu - Gemm::native_i8: a quantized projection on the int8 dot-product down kernel for FP16 or BF16
+// src/prefill/gemm_native_i8_parity.cu - Gemm::native_i8: a quantized projection on the int8 dot-product kernels for FP16 or BF16
 // activations, against a double product of the weight dequantized to FP16 (GPU, synthetic, no model).
 //
 // The hyper-connection read's activations are BF16 on cards without a BF16 matrix path (sm_75), and BF16 carries FP32's range: the
