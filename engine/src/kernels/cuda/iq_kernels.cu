@@ -28,6 +28,7 @@
 #include "strata/program/batch_window_planner.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/i8_dense_rule.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/kernels/i8_q2k.hpp"
 #include "strata/kernels/i8_q3k.hpp"
@@ -8693,6 +8694,9 @@ void native_expert_set_mode(int mode, int phase) {
 namespace {
 bool g_grouped_v1 = env_on("STRATA_GROUPED_V1");
 #include "i8_expert.cuh"   // OWN-I8: our own int8 dot-product kernels (native_expert_i8 below)
+#if !defined(__HIPCC__)
+#include "i8_dense.cuh"    // the large dense projections' kernel (native_dense_i8 below)
+#endif
 #include "moe_sh9_q4.cuh"   // w4-moe-shared-9th: 9th-route Q8_0 shared expert in q4_lite MoE
 // OWN-I8: STRATA_EXPERT_I8, read once: 1 = on, 0 = off, -1 = not set (then the card class decides: i8_expert_rule.hpp)
 std::atomic<bool> g_i8_mmq_free{false};   // set before main by a build without MMQ (native_expert_i8_set_mmq_free)
@@ -9046,13 +9050,30 @@ bool native_dense_i8(int ggml_type, const void* W, int64_t N, int64_t K, const u
         i8_quantize_16_kernel<true><<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(X, (long long) ldx, (long long) K, xq, n);
     else
         i8_quantize_16_kernel<false><<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(X, (long long) ldx, (long long) K, xq, n);
+    const size_t limit = i8_smem_limit();
+#if !defined(__HIPCC__)
+    int dev = 0, sms = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) {
+        std::fprintf(stderr, "native_dense_i8: the device does not say how many SMs it has\n");
+        std::exit(1);
+    }
+    if (i8_dense_kernel_wins(ggml_type, T, N, sms)) {
+        const size_t wrb = iq_row_bytes(ggml_type, K);
+        const bool taken = ggml_type == 13 ? i8d_launch<13>(W, xq, Y, N, K, T, wrb, limit, s) : ggml_type == 23 ? i8d_launch<23>(W, xq, Y, N, K, T, wrb, limit, s) :
+                           ggml_type == 8 ? i8d_launch<8>(W, xq, Y, N, K, T, wrb, limit, s) : false;
+        if (taken) {
+            check("native_dense_i8");
+            return true;
+        }
+    }
+#endif
     i8_dense_records_kernel<<<(unsigned) ((T + 255) / 256), 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, W, (int) T);
     // the tile as native_expert_i8 picks it for one group of T entries, lowered until it fits the device's shared memory.  Q5_K also takes tile 8 here:
-    // in an IQ4_XS GGUF of Qwen4-35B-A3B it is the type of the GDN qkv and gate projections, the largest dense GEMMs of a prompt, and on the 128 x 128 tile
-    // those ran ~16% faster (GTX 1660 Ti, 2.1k and 8.3k-token prompts).  The experts keep i8_tile8_allowed: Q5_K experts on tile 8 were not measured.
+    // the GDN qkv and gate projections of an IQ4_XS GGUF of Qwen4-35B-A3B ran ~16% faster on it than on tile 4 (GTX 1660 Ti, 2.1k and 8.3k-token prompts).
+    // Those calls are HIP's, and on CUDA the ones the dense kernel refuses (weights not aligned to 16 bytes).  The experts keep i8_tile8_allowed: Q5_K
+    // experts on tile 8 were not measured.
     const bool b_ok = N % 128 == 0 && K % 64 == 0;
     int tm = (T >= 96 && b_ok && (i8_tile8_allowed(ggml_type, ggml_type, false) || ggml_type == 13)) ? 8 : (int) std::max<int64_t>(2, std::min<int64_t>(4, (T + 8) / 16));
-    const size_t limit = i8_smem_limit();
     while (tm > 2 && i8_down_smem_bytes(ggml_type, tm) > limit) tm = tm == 8 ? 4 : tm - 1;
     const int bm = tm == 8 ? 128 : 16 * tm;
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);

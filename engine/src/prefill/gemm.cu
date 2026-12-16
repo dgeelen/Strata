@@ -1392,7 +1392,7 @@ bool points_into(const uint16_t* p, const uint16_t* b, int64_t n) {
     const auto u = reinterpret_cast<uintptr_t>(p), lo = reinterpret_cast<uintptr_t>(b);
     return b != nullptr && u >= lo && u < lo + (uintptr_t) n * 2;
 }
-// STRATA_DENSE_DP4A=1 (opt-in): Gemm::native's quantized dense weights on the int8 dot-product down kernel (native_dense_i8), read once.
+// STRATA_DENSE_DP4A=1 (opt-in): Gemm::native's quantized dense weights on the int8 dot-product kernels (native_dense_i8), read once.
 // On a card whose dp4a outruns its matrix units (GTX 16xx: ~4x FP32) that is the fast product; the activations go to int8 per 32 values.
 bool dense_dp4a_on() {
     static const bool on = [] {

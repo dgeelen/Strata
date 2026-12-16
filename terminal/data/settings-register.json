@@ -8543,7 +8543,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "prefill",
-   "note": "opt-in: Gemm::native's quantized dense projections (beta = 0, rows of N) on the int8 dp4a down kernel (native_dense_i8), activations to int8 per 32 values; for cards whose dp4a outruns their matrix units (GTX 16xx). CUDA only. [src/prefill/gemm.cu]",
+   "note": "opt-in: Gemm::native's quantized dense projections (beta = 0, rows of N) on the int8 dp4a kernels (native_dense_i8), activations to int8 per 32 values; for cards whose dp4a outruns their matrix units (GTX 16xx). CUDA only. [src/prefill/gemm.cu]",
    "retire_after": "",
    "retired_in": ""
   },

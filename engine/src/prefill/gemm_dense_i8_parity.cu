@@ -1,4 +1,4 @@
-// src/prefill/gemm_dense_i8_parity.cu - Gemm::native with STRATA_DENSE_DP4A=1 (a quantized dense projection on the int8 dot-product down kernel,
+// src/prefill/gemm_dense_i8_parity.cu - Gemm::native with STRATA_DENSE_DP4A=1 (a quantized dense projection on the int8 dot-product kernels,
 // strata::kernels::native_dense_i8) against a double product of the weight dequantized to FP16 (GPU, synthetic, no model).
 //
 // The route shows in the error: the int8 kernel quantizes the activations per 32 values (relative RMS ~5e-3), the GEMM paths multiply the FP16

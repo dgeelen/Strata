@@ -153,7 +153,8 @@ bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void*
 void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                       void* scratch, float* out, void* stream);
-/// A dense projection on the int8 dot-product down kernel (CUDA / HIP builds; no Metal definition): Y[t * N + n] = sum_k W[n, k] X[t * ldx + k] for t < T,
+/// A dense projection on an int8 dot-product kernel, the large ones of IQ4_XS, Q5_K and Q8_0 on one of their own (CUDA; i8_dense.cuh, tile code 9), the others
+/// on the experts' down kernel (CUDA / HIP builds; no Metal definition): Y[t * N + n] = sum_k W[n, k] X[t * ldx + k] for t < T,
 /// W the GGUF blocks of `ggml_type` (N rows of K values), X FP16, or BF16 with `x_bf16` (read as BF16, so values past FP16's range stay finite).
 /// X is quantized per 32 values first (native_expert_i8_quantize's numbers), so the result
 /// carries the int8 activation error of the expert path, not FP16's.  Covered (`native_dense_i8_supported`): IQ4_XS, IQ4_NL, Q5_K, Q6_K, Q8_0, Q5_0, Q5_1, Q2_0,

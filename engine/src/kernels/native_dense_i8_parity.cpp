@@ -1,4 +1,4 @@
-// src/kernels/native_dense_i8_parity.cpp - native_dense_i8 (a dense projection on the int8 dot-product down kernel) against a
+// src/kernels/native_dense_i8_parity.cpp - native_dense_i8 (a dense projection on the int8 dot-product kernels) against a
 // double-precision product of the same weights dequantized to FP16 (dequant_f16) and the same FP16 activations.  GPU, synthetic, no model.
 //
 //     build/native_dense_i8_parity        the checks (a ctest; 77 without a device)
@@ -6,8 +6,10 @@
 // The activations are quantized per 32 values to int8 inside the call, so the two agree to the int8 error (relative RMS checked below 1e-2;
 // about 3e-3 measured).  Per covered call: the call says it ran, every written value is finite, rows past T keep their NaN pattern, and a second
 // run gives the same bits.  Formats: IQ4_XS, Q5_K, Q6_K, Q8_0, IQ4_NL (the dense types of the GGUF packs) and Q5_0, Q5_1, Q2_0 (the other types it takes); shapes of Qwen4-35B-A3B's
-// projections, one token, a strided X, a T past one tile.  The tile: a projection of 96 tokens or more, N a multiple of 128 and K of 64, runs on the
-// 128 x 128 tile (native_expert_i8_last_launch's tile 8) in the formats of the GGUF packs' large projections, Q5_K (the GDN qkv and gate) included.  Not covered (false, nothing written): N not a multiple of 64, K not a multiple of 128,
+// projections, one token, a strided X, token counts around the tiles' edges.  The tile: a projection of 96 tokens or more in the formats of the GGUF
+// packs' large projections (IQ4_XS, Q5_K, Q8_0), N a multiple of 128 and K of 256, every weight row aligned to 16 bytes, runs on the dense kernel where i8_dense_rule.hpp finds it faster (CUDA;
+// native_expert_i8_last_launch's tile 9); with other weights on the experts' 128 x 128 tile (8), and where a block may have less shared memory than
+// these need on a smaller one.  Not covered (false, nothing written): N not a multiple of 64, K not a multiple of 128,
 // a K that splits a super-block, Q4_K, a type the kernel has no decoder for.
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -21,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace k = strata::kernels;
@@ -46,6 +49,25 @@ const Fmt kFmts[] = {
     {8, 34, 32, {0, -1}, "Q8_0"},      {20, 18, 32, {0, -1}, "IQ4_NL"},
     {6, 22, 32, {0, -1}, "Q5_0"},      {7, 24, 32, {0, 2}, "Q5_1"},     {42, 18, 64, {0, -1}, "Q2_0"},
 };
+
+// the shared memory a block may have, as native_dense_i8 sees it: the device's own limit (0) or a smaller device's
+void set_smem_limit(size_t bytes) {
+    const std::string v = std::to_string(bytes);
+#ifdef _WIN32
+    _putenv_s("STRATA_I8_SMEM_LIMIT", v.c_str());
+#else
+    setenv("STRATA_I8_SMEM_LIMIT", v.c_str(), 1);
+#endif
+}
+constexpr int kExpertTile = 8, kDenseTile = 9;
+// Both take up to ~55 KB of shared memory a block; a device that allows less (48 KB on Pascal) falls back to a smaller tile.
+constexpr size_t kTileSmem = 56 * 1024;
+bool tile_available(int tile) {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    if (tile == kDenseTile) return false;   // CUDA only
+#endif
+    return k::native_expert_i8_smem_limit() >= kTileSmem;
+}
 
 uint16_t sane_half(std::mt19937& rng) {   // 2^-10 .. 2^-6, either sign
     const uint32_t r = rng();
@@ -124,39 +146,38 @@ void check(const Fmt& f, int64_t T, int64_t N, int64_t K, int64_t ldx, std::mt19
     cudaFree(W); cudaFree(X); cudaFree(Wf); cudaFree(Y); cudaFree(scr);
 }
 
-// Tile 8 takes up to ~53 KB of shared memory a block (Q5_K, with its activation sums); a device that allows less (48 KB on Pascal) or a lowered
-// STRATA_I8_SMEM_LIMIT makes the call fall back to a smaller tile, which this check does not judge.
-constexpr size_t kTile8Smem = 56 * 1024;
-
-void check_tile(const Fmt& f, cudaStream_t s) {
-    const int64_t T = 200, N = 2048, K = 2048;
-    if (k::native_expert_i8_smem_limit() < kTile8Smem) {
-        std::printf("tile: %-7s skipped: the device allows %zu bytes of shared memory a block\n", f.name, k::native_expert_i8_smem_limit());
-        return;
-    }
-    void *W = nullptr, *scr = nullptr;
+// which kernel a projection of T tokens runs on, the weights `off` bytes past a 256-byte boundary; with a `limit` on a block's shared memory (bytes; 0: the
+// device's own) whichever it is (want 0) must stay within it
+void check_tile(const Fmt& f, int64_t T, int64_t N, int64_t K, size_t limit, int off, int want, cudaStream_t s) {
+    if (want && !tile_available(want)) { std::printf("tile: %-7s skipped: tile %d does not run on this device\n", f.name, want); return; }
+    uint8_t* W = nullptr;
+    void* scr = nullptr;
     uint16_t* X = nullptr;
     float* Y = nullptr;
-    ck(cudaMalloc(&W, (size_t) (N * K / f.block_vals) * (size_t) f.block_bytes), "W");
+    const size_t wb = (size_t) (N * K / f.block_vals) * (size_t) f.block_bytes;
+    ck(cudaMalloc((void**) &W, wb + 16), "W");
     ck(cudaMalloc((void**) &X, (size_t) (T * K) * 2), "X");
     ck(cudaMalloc((void**) &Y, (size_t) (T * N) * 4), "Y");
     ck(cudaMalloc(&scr, k::native_dense_i8_scratch_bytes(T, K)), "scratch");
-    ck(cudaMemset(W, 0, (size_t) (N * K / f.block_vals) * (size_t) f.block_bytes), "W");
+    ck(cudaMemset(W, 0, wb + 16), "W");
     ck(cudaMemset(X, 0, (size_t) (T * K) * 2), "X");
-    const bool ran = k::native_dense_i8(f.type, W, N, K, X, K, Y, T, scr, s);
+    set_smem_limit(limit);
+    const bool ran = k::native_dense_i8(f.type, W + off, N, K, X, K, Y, T, scr, s);
+    set_smem_limit(0);
     ck(cudaStreamSynchronize(s), "tile run");
     const auto la = k::native_expert_i8_last_launch();
-    const bool fail = !ran || la.tile != 8 || la.down_err != 0;
-    std::printf("tile: %-7s T %lld N %lld K %lld: tile %d (want 8)%s\n", f.name, (long long) T, (long long) N, (long long) K, la.tile, fail ? "  FAIL" : "");
+    const bool fail = !ran || (want && la.tile != want) || (limit && la.down_bytes > limit) || la.down_err != 0;
+    std::printf("tile: %-7s T %lld N %lld K %lld limit %zu offset %d: tile %d (want %d), %zu bytes%s\n", f.name, (long long) T, (long long) N, (long long) K, limit, off,
+                la.tile, want, la.down_bytes, fail ? "  FAIL" : "");
     g_fail += fail;
     cudaFree(W); cudaFree(X); cudaFree(Y); cudaFree(scr);
 }
 
-// The same weights at other addresses give the same bits: i8b_kernel's wide loads need the blocks (IQ4_XS: 8 bytes, Q5_K: 16) or the rows
-// (Q8_0: 8 bytes) aligned, and an offset of 4 or 8 bytes makes the kernel take its narrower loads where they are not.
+// The same weights at other addresses give the same bits on the experts' 128 x 128 tile: it reads IQ4_XS and Q8_0 with wide loads where the weights are
+// aligned to 8 bytes, and 2 bytes at a time where they are not.
 void check_weight_offsets(const Fmt& f, std::mt19937& rng, cudaStream_t s) {
-    const int64_t T = 200, N = 2048, K = 1024;   // tile 8 (T >= 96), 4 super-blocks a row
-    if (k::native_expert_i8_smem_limit() < kTile8Smem) {
+    const int64_t T = 200, N = 2048, K = 1024;   // 4 super-blocks a row
+    if (!tile_available(kExpertTile)) {
         std::printf("offset: %-7s skipped: not enough shared memory for tile 8\n", f.name);
         return;
     }
@@ -174,14 +195,15 @@ void check_weight_offsets(const Fmt& f, std::mt19937& rng, cudaStream_t s) {
     ck(cudaMalloc(&scr, k::native_dense_i8_scratch_bytes(T, K)), "scratch");
     ck(cudaMemcpy(X, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice), "X copy");
     std::vector<float> y0((size_t) (T * N)), y(y0.size());
-    for (const int off : {0, 4, 8}) {
+    const int first = 8;   // not aligned to 16 bytes: the dense kernel does not take it
+    for (const int off : {first, 4, 12}) {
         ck(cudaMemcpy(W + off, wh.data(), wh.size(), cudaMemcpyHostToDevice), "W copy");
         ck(cudaMemset(Y, 0xff, y.size() * 4), "Y NaN");
         ck(cudaDeviceSynchronize(), "inputs in place");   // as in check()
-        const bool ran = k::native_dense_i8(f.type, W + off, N, K, X, K, Y, T, scr, s) && k::native_expert_i8_last_launch().tile == 8;
+        const bool ran = k::native_dense_i8(f.type, W + off, N, K, X, K, Y, T, scr, s) && k::native_expert_i8_last_launch().tile == kExpertTile;
         ck(cudaStreamSynchronize(s), "offset run");
-        ck(cudaMemcpy((off ? y : y0).data(), Y, y.size() * 4, cudaMemcpyDeviceToHost), "Y back");
-        if (!off && ran) continue;
+        ck(cudaMemcpy((off == first ? y0 : y).data(), Y, y.size() * 4, cudaMemcpyDeviceToHost), "Y back");
+        if (off == first && ran) continue;
         const bool fail = !ran || std::memcmp(y.data(), y0.data(), y.size() * 4) != 0;
         std::printf("offset: %-7s weights at +%d: %s\n", f.name, off, !ran ? "not run on tile 8  FAIL" : fail ? "other bits  FAIL" : "ok");
         g_fail += fail;
@@ -189,18 +211,45 @@ void check_weight_offsets(const Fmt& f, std::mt19937& rng, cudaStream_t s) {
     cudaFree(W); cudaFree(X); cudaFree(Y); cudaFree(scr);
 }
 
-// Q5_K on tile 8, bit for bit: every token has codes in one 32-value sub-block only, and all scales are powers of two, so each product is an integer
-// below 2^24 times a power of two and every float step is exact.  The result must equal plain integer arithmetic on the block's bytes.  Rows 0..3
-// (all bytes 0xff: code 31, scale 63, minimum 63) and tokens 0..15 (all activations 127) are the largest sums the format can give.
-void check_q5k_exact(std::mt19937& rng, cudaStream_t s) {
-    const int64_t T = 256, N = 128, K = 512;
-    if (k::native_expert_i8_smem_limit() < kTile8Smem) { std::printf("exact: Q5_K skipped: not enough shared memory for tile 8\n"); return; }
-    const int64_t blocks = K / 256, subs = K / 32;
-    std::vector<uint8_t> wh((size_t) (N * blocks * 176));
+// sum over a sub-block's 32 values of (its integer weights) x (a): the block's bytes decoded by the formats' definitions, its fp16 scales left out
+long long integer_sum(int type, const uint8_t* b, int ib, const int* a) {
+    static const int kIq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+    long long qa = 0, sa = 0;
+    if (type == 13) {   // Q5_K: d, dmin, 12 bytes of 6-bit scales and minimums (ggml's get_scale_min_k4), 32 bytes of fifth bits, 128 of nibbles
+        const uint8_t* const sb = b + 4;
+        const int sc = ib < 4 ? sb[ib] & 63 : (sb[ib + 4] & 15) | ((sb[ib - 4] >> 6) << 4);
+        const int mn = ib < 4 ? sb[ib + 4] & 63 : (sb[ib + 4] >> 4) | ((sb[ib] >> 6) << 4);
+        for (int i = 0; i < 32; ++i) {
+            const int code = ((b[48 + 32 * (ib / 2) + i] >> (4 * (ib & 1))) & 15) | (((b[16 + i] >> ib) & 1) << 4);
+            qa += code * a[i];
+            sa += a[i];
+        }
+        return sc * qa - mn * sa;
+    }
+    if (type == 23) {   // IQ4_XS: d, 2 high bits a scale (16 bits), 4 low bits a scale (4 bytes), 16 code bytes a sub-block
+        const int h = b[2] | (b[3] << 8);
+        const int sc = (((b[4 + ib / 2] >> (4 * (ib & 1))) & 15) | (((h >> (2 * ib)) & 3) << 4)) - 32;
+        for (int i = 0; i < 32; ++i) qa += kIq4nl[(b[8 + 16 * ib + i % 16] >> (i < 16 ? 0 : 4)) & 15] * a[i];
+        return sc * qa;
+    }
+    for (int i = 0; i < 32; ++i) qa += (int8_t) b[2 + i] * a[i];   // Q8_0: d, 32 codes
+    return qa;
+}
+
+// Bit for bit: every token has codes in one 32-value sub-block only, and all scales are powers of two, so each product is an integer below 2^24 times a
+// power of two and every float step is exact.  The result must equal plain integer arithmetic on the block's bytes.  Rows 0..3 (every byte `extreme`)
+// and tokens 0..15 (all activations 127) are the largest sums the format can give.
+void check_exact(const Fmt& f, uint8_t extreme, int tile, std::mt19937& rng, cudaStream_t s) {
+    const int64_t T = 400, N = 2048, K = 512;
+    if (!tile_available(tile)) { std::printf("exact: %-7s skipped: tile %d does not run on this device\n", f.name, tile); return; }
+    const int64_t blocks = K / f.block_vals, subs = K / 32;
+    std::vector<uint8_t> wh((size_t) (N * blocks * f.block_bytes));
     for (auto& b : wh) b = (uint8_t) (rng() & 0xff);
-    std::fill(wh.begin(), wh.begin() + (size_t) (4 * blocks * 176), (uint8_t) 0xff);
+    std::fill(wh.begin(), wh.begin() + (size_t) (4 * blocks * f.block_bytes), extreme);
     const uint16_t p4 = 0x2c00;   // 2^-4 as fp16: the block's scale and the scale of its minimums
-    for (size_t b = 0; b < (size_t) (N * blocks); ++b) { std::memcpy(&wh[b * 176], &p4, 2); std::memcpy(&wh[b * 176 + 2], &p4, 2); }
+    for (size_t b = 0; b < (size_t) (N * blocks); ++b)
+        for (int at : f.scale_at)
+            if (at >= 0) std::memcpy(&wh[b * (size_t) f.block_bytes + (size_t) at], &p4, 2);
     std::vector<int> a((size_t) (T * 32));
     std::vector<__half> xh((size_t) (T * K), __float2half(0.0f));
     for (int64_t t = 0; t < T; ++t)
@@ -209,41 +258,34 @@ void check_q5k_exact(std::mt19937& rng, cudaStream_t s) {
             a[(size_t) (t * 32 + i)] = v;
             xh[(size_t) (t * K + (t % subs) * 32 + i)] = __float2half((float) v / 128.0f);
         }
-    void *W = nullptr, *scr = nullptr;
+    void* scr = nullptr;
+    uint8_t* W = nullptr;
     uint16_t* X = nullptr;
     float* Y = nullptr;
-    ck(cudaMalloc(&W, wh.size()), "W");
+    const int off = tile == kExpertTile && tile_available(kDenseTile) ? 8 : 0;   // the dense kernel takes weights aligned to 16 bytes only
+    ck(cudaMalloc((void**) &W, wh.size() + 16), "W");
     ck(cudaMalloc((void**) &X, xh.size() * 2), "X");
     ck(cudaMalloc((void**) &Y, (size_t) (T * N) * 4), "Y");
     ck(cudaMalloc(&scr, k::native_dense_i8_scratch_bytes(T, K)), "scratch");
-    ck(cudaMemcpy(W, wh.data(), wh.size(), cudaMemcpyHostToDevice), "W copy");
+    ck(cudaMemcpy(W + off, wh.data(), wh.size(), cudaMemcpyHostToDevice), "W copy");
     ck(cudaMemcpy(X, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice), "X copy");
     ck(cudaDeviceSynchronize(), "inputs in place");   // as in check()
-    const bool ran = k::native_dense_i8(13, W, N, K, X, K, Y, T, scr, s);
-    const int tile = k::native_expert_i8_last_launch().tile;
+    const bool ran = k::native_dense_i8(f.type, W + off, N, K, X, K, Y, T, scr, s);
+    const int got = k::native_expert_i8_last_launch().tile;
     ck(cudaStreamSynchronize(s), "exact run");
     std::vector<float> y((size_t) (T * N));
     ck(cudaMemcpy(y.data(), Y, y.size() * 4, cudaMemcpyDeviceToHost), "Y back");
     long long bad = 0;
     for (int64_t t = 0; t < T; ++t)
         for (int64_t n = 0; n < N; ++n) {
-            const int64_t sub = t % subs;
-            const int ib = (int) (sub % 8);
-            const uint8_t* const b = &wh[(size_t) ((n * blocks + sub / 8) * 176)];
-            const uint8_t* const sb = b + 4;   // 12 bytes: 6-bit scales and minimums, ggml's get_scale_min_k4
-            const int sc = ib < 4 ? sb[ib] & 63 : (sb[ib + 4] & 15) | ((sb[ib - 4] >> 6) << 4);
-            const int mn = ib < 4 ? sb[ib + 4] & 63 : (sb[ib + 4] >> 4) | ((sb[ib] >> 6) << 4);
-            long long qa = 0, sa = 0;
-            for (int i = 0; i < 32; ++i) {
-                const int code = ((b[48 + 32 * (ib / 2) + i] >> (4 * (ib & 1))) & 15) | (((b[16 + i] >> ib) & 1) << 4);
-                qa += code * a[(size_t) (t * 32 + i)];
-                sa += a[(size_t) (t * 32 + i)];
-            }
-            const float want = (float) ((double) (sc * qa - mn * sa) / 2048.0);   // 2^-4 x 2^-7
+            const int64_t sub = t % subs, per = f.block_vals / 32;
+            const uint8_t* const b = &wh[(size_t) ((n * blocks + sub / per) * f.block_bytes)];
+            const float want = (float) ((double) integer_sum(f.type, b, (int) (sub % per), &a[(size_t) (t * 32)]) / 2048.0);   // 2^-4 x 2^-7
             if (y[(size_t) (t * N + n)] != want) ++bad;
         }
-    const bool fail = !ran || tile != 8 || bad != 0;
-    std::printf("exact: Q5_K tile %d (want 8): %lld of %lld values differ from integer arithmetic%s\n", tile, bad, (long long) (T * N), fail ? "  FAIL" : "");
+    const bool fail = !ran || got != tile || bad != 0;
+    std::printf("exact: %-7s tile %d (want %d): %lld of %lld values differ from integer arithmetic%s\n", f.name, got, tile, bad, (long long) (T * N),
+                fail ? "  FAIL" : "");
     g_fail += fail;
     cudaFree(W); cudaFree(X); cudaFree(Y); cudaFree(scr);
 }
@@ -282,22 +324,33 @@ int main() {
     cudaStream_t s;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
     std::mt19937 rng(20261209);
-#ifdef _WIN32
-    _putenv_s("STRATA_I8_SMEM_LIMIT", "0");   // the device's own limit: check_tile judges the tile it allows
-#else
-    setenv("STRATA_I8_SMEM_LIMIT", "0", 1);
-#endif
+    set_smem_limit(0);
     for (const Fmt& f : kFmts) {
         check(f, 200, 2048, 2048, 2048, rng, s);   // a GDN / attention projection's shape, two tiles of rows
         check(f, 1, 512, 4096, 4096, rng, s);      // one token
         check(f, 37, 4096, 512, 512 + 64, rng, s); // a strided X, a part tile
     }
     check(kFmts[0], 130, 8192, 2048, 2048, rng, s);   // the GDN qkv's width
-    for (const Fmt& f : kFmts)
-        if (f.type == 23 || f.type == 13 || f.type == 8) check_tile(f, s);   // IQ4_XS, Q5_K, Q8_0: the packs' large projections
-    for (const Fmt& f : kFmts)
-        if (f.type == 23 || f.type == 13 || f.type == 8) check_weight_offsets(f, rng, s);
-    check_q5k_exact(rng, s);
+    for (const Fmt& f : kFmts) {
+        if (f.type != 23 && f.type != 13 && f.type != 8) continue;   // IQ4_XS, Q5_K, Q8_0: the packs' large projections
+        // token counts around the dense kernel's tiles (144 tokens for Q5_K, 192 for the others) and its warps' shares of them
+        for (const int64_t T : {96, 144, 145, 192, 193, 385}) check(f, T, 2048, 512, 512, rng, s);
+        check(f, 96, 128, 512, 512, rng, s);    // one row of blocks on the dense kernel
+        check(f, 200, 256, 512, 512, rng, s);   // few outputs: Q5_K on the dense kernel, the others on the experts'
+        check(f, 200, 2048, 8192, 8192 + 32, rng, s);   // the hyper-connection down's length, a strided X
+        check(f, 200, 4096, 256, 256, rng, s);         // the hyper-connection up's, one super-block a row
+        check_tile(f, 200, 2048, 2048, 0, 0, kDenseTile, s);
+        check_tile(f, 96, 128, 512, 0, 0, kDenseTile, s);
+        check_tile(f, 95, 128, 512, 0, 0, 4, s);
+        check_tile(f, 200, 2048, 8192, 0, 0, kDenseTile, s);
+        check_tile(f, 200, 256, 512, 0, 0, f.type == 13 ? kDenseTile : kExpertTile, s);   // few outputs: i8_dense_rule.hpp
+        check_tile(f, 96, 128, 256, 0, 0, f.type == 23 ? kExpertTile : kDenseTile, s);   // an IQ4_XS row of one block is 136 bytes: not 16-byte aligned
+        check_tile(f, 200, 2048, 2048, 48 * 1024, 0, 0, s);
+        check_tile(f, 200, 2048, 2048, 0, 8, kExpertTile, s);
+        if (f.type != 13) check_weight_offsets(f, rng, s);   // (Q5_K's wide loads need 16 bytes: the dense kernel's case)
+        for (const int tile : {kExpertTile, kDenseTile}) check_exact(f, f.type == 13 ? 0xff : f.type == 8 ? 0x80 : 0x00, tile, rng, s);
+    }
+    check_tile(kFmts[3], 200, 2048, 2048 + 128, 0, 0, kExpertTile, s);   // Q8_0, K not a multiple of 256
     check_refused(23, 2048 + 32, 2048, "N not a multiple of 64", s);
     check_refused(8, 2048, 2048 + 32, "K not a multiple of 128", s);
     check_refused(23, 2048, 2048 + 128, "K splits a 256-value super-block", s);
