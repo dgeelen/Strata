@@ -8985,20 +8985,48 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
 }
 
 namespace {
-// native_expert_i8_quantize's blocks from FP16 or BF16 rows of stride ldx (k values a row, a multiple of 32: a warp is whole blocks)
-template <bool BF16>
-__global__ void i8_quantize_16_kernel(const uint16_t* __restrict__ x, long long ldx, long long k, block_q8_1* __restrict__ y, long long n) {
-    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const uint16_t b = x[(i / k) * ldx + i % k];
-    const float xi = BF16 ? __uint_as_float((uint32_t) b << 16) : __half2float(__ushort_as_half(b));
-    float amax = fabsf(xi);
+// native_expert_i8_quantize's blocks from FP16 or BF16 rows of stride ldx (k values a row, a multiple of 32).  A thread takes 8 consecutive values of
+// one row, so four neighbouring lanes hold a block and share its maximum over two shuffles; grid.x covers a row's k / 8 groups and grid.y strides over
+// the rows, which keeps 64-bit division out of the index.  VEC: the 8 values in one 16-byte load, which the caller allows only when x and ldx keep
+// every group 16-byte aligned.  Each value is coded as one thread a value would (the maximum is exact in any order), so the bits do not depend on it.
+template <bool BF16, bool VEC>
+__global__ void i8_quantize_16_kernel(const uint16_t* __restrict__ x, long long ldx, int k, block_q8_1* __restrict__ y, int rows) {
+    const int g = blockIdx.x * blockDim.x + threadIdx.x;
+    const bool live = g < k / 8;   // whole blocks of 4 lanes are live or not (k / 8 is a multiple of 4), so the shuffles below stay within live lanes
+    for (int r = blockIdx.y; r < rows; r += gridDim.y) {
+        const uint16_t* src = x + (long long) r * ldx + 8 * g;
+        uint16_t b[8] = {};
+        if (live) {
+            if (VEC) {
+                const uint4 v = *reinterpret_cast<const uint4*>(src);
+                const uint32_t w[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    const float d_inv = 127.0f / amax;
-    const long long ib = i / 32, iqs = i % 32;
-    y[ib].qs[iqs] = i8_code(xi, d_inv, amax);
-    if (iqs == 0) i8_put_scale(&y[ib], amax, d_inv);
+                for (int j = 0; j < 4; ++j) { b[2 * j] = (uint16_t) (w[j] & 0xffffu); b[2 * j + 1] = (uint16_t) (w[j] >> 16); }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) b[j] = src[j];
+            }
+        }
+        float xi[8];
+        float amax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            xi[j] = BF16 ? __uint_as_float((uint32_t) b[j] << 16) : __half2float(__ushort_as_half(b[j]));
+            amax = fmaxf(amax, fabsf(xi[j]));
+        }
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        if (!live) continue;
+        const float d_inv = 127.0f / amax;
+        block_q8_1* const blk = &y[(long long) r * (k / 32) + g / 4];
+        uint32_t q[2] = {0u, 0u};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) q[j / 4] |= (uint32_t) (uint8_t) i8_code(xi[j], d_inv, amax) << (8 * (j % 4));
+        uint32_t* const qs = reinterpret_cast<uint32_t*>(blk->qs + 8 * (g % 4));   // qs follows the 4-byte ds, so it is 4-byte aligned
+        qs[0] = q[0];
+        qs[1] = q[1];
+        if (g % 4 == 0) i8_put_scale(blk, amax, d_inv);
+    }
 }
 // the down kernel's group tables for one group that holds every row: the weight, rows [0, T), each row written to its own index
 __global__ void i8_dense_records_kernel(unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups, int32_t* ent_dst, const void* w, int t) {
@@ -9045,11 +9073,18 @@ bool native_dense_i8(int ggml_type, const void* W, int64_t N, int64_t K, const u
     int32_t* const n_groups = (int32_t*) (head + 16);
     int32_t* const tile_off = (int32_t*) (head + 24);
     int32_t* const ent_dst = (int32_t*) (head + kI8DenseHead);
-    const long long n = (long long) T * K;
-    if (x_bf16)
-        i8_quantize_16_kernel<true><<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(X, (long long) ldx, (long long) K, xq, n);
-    else
-        i8_quantize_16_kernel<false><<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(X, (long long) ldx, (long long) K, xq, n);
+    {
+        // K fits an int: native_dense_i8_supported keeps N (at least 64) rows of K weights under 2^32 bytes; T does by the check above
+        const dim3 grid((unsigned) ((K / 8 + 255) / 256), (unsigned) std::min<int64_t>(T, 65535));
+        const bool vec = (((uintptr_t) X | (uintptr_t) (ldx * 2)) & 15u) == 0;
+        if (x_bf16) {
+            if (vec) i8_quantize_16_kernel<true, true><<<grid, 256, 0, s>>>(X, (long long) ldx, (int) K, xq, (int) T);
+            else i8_quantize_16_kernel<true, false><<<grid, 256, 0, s>>>(X, (long long) ldx, (int) K, xq, (int) T);
+        } else {
+            if (vec) i8_quantize_16_kernel<false, true><<<grid, 256, 0, s>>>(X, (long long) ldx, (int) K, xq, (int) T);
+            else i8_quantize_16_kernel<false, false><<<grid, 256, 0, s>>>(X, (long long) ldx, (int) K, xq, (int) T);
+        }
+    }
     const size_t limit = i8_smem_limit();
 #if !defined(__HIPCC__)
     int dev = 0, sms = 0;

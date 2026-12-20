@@ -1139,6 +1139,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(native_dense_i8_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME native_dense_i8_parity COMMAND native_dense_i8_parity)
   set_tests_properties(native_dense_i8_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(native_dense_i8_layout_parity src/kernels/native_dense_i8_layout_parity.cpp)
+  target_include_directories(native_dense_i8_layout_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(native_dense_i8_layout_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME native_dense_i8_layout_parity COMMAND native_dense_i8_layout_parity)
+  set_tests_properties(native_dense_i8_layout_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # native_dense_i8 at Qwen4-35B-A3B's projection shapes, synthetic weights: time a call and multiply-adds a second (a benchmark, no test).
   # Not in the default build: `cmake --build <dir> --target native_dense_bench`.
   add_executable(native_dense_bench EXCLUDE_FROM_ALL src/kernels/native_dense_bench.cpp)
