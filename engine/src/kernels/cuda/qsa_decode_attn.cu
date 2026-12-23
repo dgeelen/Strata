@@ -785,7 +785,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* q
 //   - the probabilities are stored cell-major, so the value loop reads a cell's 12 as three 16-byte broadcasts.
 // RTX 2080 Ti, 2051 selected cells: 1 / 2 / 3 / 4 queries 51.6 / 78.5 / 110 / 146 -> 34.5 / 41.0 / 73.0 / 84.9 us
 // (with the merge); 600 cells 45.9 / 74.6 / 105 / 137 -> 28.6 / 32.8 / 33.5 / 33.3 us.  STRATA_ATTN_V3=0 keeps the
-// default kernel; =1 takes this one on any CUDA card.
+// default kernel; =1 takes this one on any CUDA card (with 8 query heads per KV head: attn_chunk_q8_staged_kernel).
 __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* q_, QsaAttnPools p,
                                                                    const int32_t* ids_,
                                                                    const int32_t* step_, int n_kv_heads,
@@ -885,6 +885,170 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
 #pragma unroll
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
+#if !defined(__HIPCC__)
+// attn_chunk_q8_v3_kernel for 8 query heads per KV head, bit for bit.  That kernel spends most of its time waiting for V: it reads one byte
+// (and its scale) per cell and thread, each read only after the last one's result was used.  Here every K and V read of the chunk is
+// issued at once, 8 bytes a thread, and V waits in shared memory until the probabilities are known:
+//   - a warp takes 8 consecutive cells, and stages their V codes transposed: one word holds one dimension of 4 cells;
+//   - the lane sums of two cells (2 x 8 heads) share one 16-slot reduction, which carries 8 zeros for a single cell;
+//   - the value loop gives a thread 2 dimensions x 4 heads, not 1 x 8, so that it reads half as many probabilities;
+//   - it makes a scaled value from its code in one fused multiply-add: the byte (sign bit flipped: code + 128) placed at mantissa bits 8-15
+//     of 2^15 is the float 32768 + 128 + code, and 32896 times an fp16 scale fits a float exactly, so fma(x, scale, -32896 * scale) is
+//     code * scale without a rounding.
+// A masked cell is staged as code -1 with scale 1: its probability is +0, so it adds -0, which changes no bits of any sum.
+// GTX 1660 Ti, 2,051 selected cells, qsa_rows_bench: 1 query 86 -> 45 us, 4 queries 281 -> 112 us.
+__device__ __forceinline__ float q8_biased_code(uint32_t w, int j) {   // 32768 + byte j of w
+    return __uint_as_float(__byte_perm(w, 0x47000000u, 0x7604u | ((uint32_t) j << 4)));
+}
+__global__ void __launch_bounds__(THREADS) attn_chunk_q8_staged_kernel(const float* q_, QsaAttnPools p, const int32_t* ids_,
+                                                                       const int32_t* step_, int n_kv_heads, int page_size, float scale,
+                                                                       float* part_acc_, float* part_m_, float* part_l_, int n_chunks,
+                                                                       int cap, long long scratch_stride) {
+    if constexpr (G == 8 && HD == 256 && KV_Q8_GROUP == 64 && CHUNK == 64) {
+    pdl_trigger();
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT_SM90 q = q_;
+    const int32_t* STRATA_PDL_RESTRICT_SM90 ids = ids_;
+    const int32_t* STRATA_PDL_RESTRICT_SM90 step = step_;
+    float* STRATA_PDL_RESTRICT_SM90 part_acc = part_acc_;
+    float* STRATA_PDL_RESTRICT_SM90 part_m = part_m_;
+    float* STRATA_PDL_RESTRICT_SM90 part_l = part_l_;
+    q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
+    ids += (size_t) blockIdx.z * (size_t) cap;
+    step += (size_t) blockIdx.z * kStepCount;
+    part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
+    part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
+    part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
+    constexpr int CELLS = CHUNK / WARPS;   // a warp's cells
+    __shared__ __align__(16) uint32_t sv[CHUNK / 4][HD];
+    __shared__ __align__(16) float svs[HD / KV_Q8_GROUP][CHUNK];
+    __shared__ __align__(16) float spt[CHUNK][G];
+    __shared__ __align__(16) float sq[G][HD];
+    __shared__ long long srow[CHUNK];
+    const int n_ids = step[kStepWidth];
+    const int chunk = blockIdx.x, kvh = blockIdx.y;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int c0 = chunk * CHUNK;
+    const int n_here = min(CHUNK, n_ids - c0);
+    const int slot = kvh * n_chunks + chunk;
+    if (n_here <= 0) {
+        if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
+        return;
+    }
+    // sq as in attn_chunk_q8_v3_kernel: the two float4 halves of lanes with bit 2 swapped
+    for (int i = t; i < G * HD; i += THREADS) {
+        const int d = i % HD;
+        sq[i / HD][d ^ ((d >> 3) & 4)] = q[(size_t) (kvh * G) * HD + i];
+    }
+    if (t < CHUNK) {
+        long long r = -1;
+        if (t < n_here) {
+            const int cell = ids[c0 + t];
+            const long long page = (long long) p.page_table[cell / page_size];
+            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+        }
+        srow[t] = r;
+    }
+    __syncthreads();
+    const int cw = warp * CELLS, group = lane * 8 / KV_Q8_GROUP;
+    uint2 k_codes[CELLS], v_codes[CELLS];
+    uint16_t k_scale[CELLS], v_scale[CELLS];
+    uint32_t live = 0;
+#pragma unroll
+    for (int i = 0; i < CELLS; ++i) {
+        const long long r = srow[cw + i];
+        if (r >= 0) {
+            live |= 1u << i;
+            k_codes[i] = *reinterpret_cast<const uint2*>(p.k_q + r * HD + lane * 8);
+            v_codes[i] = *reinterpret_cast<const uint2*>(p.v_q + r * HD + lane * 8);
+            k_scale[i] = p.k_scale[r * (HD / KV_Q8_GROUP) + group];
+            v_scale[i] = p.v_scale[r * (HD / KV_Q8_GROUP) + group];
+        } else {
+            k_codes[i] = make_uint2(0u, 0u);
+            v_codes[i] = make_uint2(~0u, ~0u);   // eight codes of -1
+            k_scale[i] = 0;
+            v_scale[i] = 0x3C00;                 // 1.0
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < CELLS; g += 4) {
+        if (lane * 8 % KV_Q8_GROUP == 0)
+            *reinterpret_cast<float4*>(&svs[group][cw + g]) =
+                make_float4(__half2float(__ushort_as_half(v_scale[g])), __half2float(__ushort_as_half(v_scale[g + 1])),
+                            __half2float(__ushort_as_half(v_scale[g + 2])), __half2float(__ushort_as_half(v_scale[g + 3])));
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {   // 4 cells x 4 dimensions, transposed
+            const uint32_t a = w ? v_codes[g].y : v_codes[g].x, b = w ? v_codes[g + 1].y : v_codes[g + 1].x;
+            const uint32_t c = w ? v_codes[g + 2].y : v_codes[g + 2].x, d = w ? v_codes[g + 3].y : v_codes[g + 3].x;
+            const uint32_t ab0 = __byte_perm(a, b, 0x5140), ab1 = __byte_perm(a, b, 0x7362);
+            const uint32_t cd0 = __byte_perm(c, d, 0x5140), cd1 = __byte_perm(c, d, 0x7362);
+            *reinterpret_cast<uint4*>(&sv[(cw + g) / 4][lane * 8 + 4 * w]) =
+                make_uint4(__byte_perm(ab0, cd0, 0x5410), __byte_perm(ab0, cd0, 0x7632),
+                           __byte_perm(ab1, cd1, 0x5410), __byte_perm(ab1, cd1, 0x7632));
+        }
+    }
+    float qr[G][8];
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        const int qflip = lane & 4;
+        const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + qflip]);
+        const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + (qflip ^ 4)]);
+        qr[h][0] = qa.x; qr[h][1] = qa.y; qr[h][2] = qa.z; qr[h][3] = qa.w;
+        qr[h][4] = qb.x; qr[h][5] = qb.y; qr[h][6] = qb.z; qr[h][7] = qb.w;
+    }
+#pragma unroll
+    for (int i = 0; i < CELLS; i += 2) {
+        float part[16];
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const float sc = __half2float(__ushort_as_half(k_scale[i + e]));
+            const int8_t* b = reinterpret_cast<const int8_t*>(&k_codes[i + e]);
+            float k8[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) k8[j] = (float) b[j] * sc;
+#pragma unroll
+            for (int h = 0; h < 8; ++h)
+                part[8 * e + h] = k8[0] * qr[h][0] + k8[1] * qr[h][1] + k8[2] * qr[h][2] + k8[3] * qr[h][3] +
+                                  k8[4] * qr[h][4] + k8[5] * qr[h][5] + k8[6] * qr[h][6] + k8[7] * qr[h][7];
+        }
+        const float score = reduce12_gfx906(part, lane);
+        const int s16 = reduce12_head_of_lane(lane), e = s16 >> 3;
+        if ((lane & 1) == 0) spt[cw + i + e][s16 & 7] = (live >> (i + e) & 1u) ? score * scale : -FLT_MAX;
+    }
+    __syncthreads();
+    for (int h = warp; h < G; h += WARPS) {
+        const float a = spt[lane][h], b = spt[lane + 32][h];
+        const float m = warp_max(fmaxf(a, b));
+        const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - m) : 0.0f;
+        const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
+        spt[lane][h] = ea;
+        spt[lane + 32][h] = eb;
+        const float l = warp_sum(ea + eb);
+        if (lane == 0) { part_m[slot * G + h] = m; part_l[slot * G + h] = l; }
+    }
+    __syncthreads();
+    const int d0 = 2 * (t & 127), h0 = 4 * (t >> 7);
+    float acc[2][4] = {};
+#pragma unroll 4
+    for (int g = 0; g < CHUNK / 4; ++g) {
+        const uint2 codes = *reinterpret_cast<const uint2*>(&sv[g][d0]);
+        const float4 sc4 = *reinterpret_cast<const float4*>(&svs[d0 / KV_Q8_GROUP][4 * g]);
+        const float sc[4] = {sc4.x, sc4.y, sc4.z, sc4.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float bias = -32896.0f * sc[j];
+            fold_cell<4>(acc[0], &spt[4 * g + j][h0], fmaf(q8_biased_code(codes.x ^ 0x80808080u, j), sc[j], bias));
+            fold_cell<4>(acc[1], &spt[4 * g + j][h0], fmaf(q8_biased_code(codes.y ^ 0x80808080u, j), sc[j], bias));
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < 4; ++h)
+        *reinterpret_cast<float2*>(&part_acc[((size_t) slot * G + h0 + h) * HD + d0]) = make_float2(acc[0][h], acc[1][h]);
+    }
+}
+// where attn_v3_on() picks the v3 kernel, the staged one runs instead for this geometry
+constexpr bool kStagedV3 = G == 8 && HD == 256 && KV_Q8_GROUP == 64 && CHUNK == 64;
+#endif
 int attn_v3_env() {
     static const int env = [] { const char* v = std::getenv("STRATA_ATTN_V3"); return v ? (v[0] == '0' ? 0 : 1) : -1; }();
     return env;
@@ -3377,8 +3541,8 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
         launch_pdl(attn_chunk_i8_fp16tc_kernel, grid, dim3(128), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
                    (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     } else if (kernel < 0 && kv_mode == 1 && attn_v3_on())   // (the parity harness names its kernel: never the environment)
-        launch_pdl(attn_chunk_q8_v3_kernel, grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
-                   (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+        launch_pdl(kStagedV3 ? attn_chunk_q8_staged_kernel : attn_chunk_q8_v3_kernel, grid, dim3(THREADS), 0, st, q, pools, ids, steps,
+                   (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     else
 #endif
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && defined(STRATA_ATTN_PRE75_BUILT)
@@ -4008,7 +4172,12 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
         }
     }
 #endif
-#if !defined(STRATA_HIP_GFX906)
+#if !defined(__HIPCC__)
+    if (kmode == 1 && attn_v3_on())
+        launch_pdl(kStagedV3 ? attn_chunk_q8_staged_kernel : attn_chunk_q8_v3_kernel, grid, dim3(THREADS), 0, st, q, pools, ids, step,
+                   (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, 0, 0);
+    else
+#elif !defined(STRATA_HIP_GFX906)
     if (kmode == 1 && attn_v3_on())
         launch_pdl(attn_chunk_q8_v3_kernel, grid, dim3(THREADS), 0, st, q, pools, ids, step, (int) s.n_head_kv,
                    (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, 0, 0);

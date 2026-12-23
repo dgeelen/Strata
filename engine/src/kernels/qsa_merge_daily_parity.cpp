@@ -248,7 +248,11 @@ struct Harness {
             std::printf("\n");
         }
         // Exercise production entry points too: either selected merger must equal the reference partials.
+        // Each one starts from NaN scratch, not from the reference's partials and output, so a value it leaves unwritten shows.
+        const size_t scratch_bytes = (size_t) k::qsa_decode_attn_scratch_floats(c.cap, s) * (size_t) c.n_q * 4;
         bool entry_same = true;
+        ck(cudaMemset(scratch, 0xFF, scratch_bytes), "batch entry scratch NaN fill");
+        ck(cudaMemset(attn_new, 0x7F, n * 4), "batch entry output fill");
         k::qsa_decode_attn_batch(q, pools.view(c.fmt, table), ids, steps, c.cap, s, scratch, attn_new, c.n_q, nullptr);
         ck(cudaDeviceSynchronize(), "batch entry sync");
         ck(cudaMemcpy(b.data(), attn_new, n * 4, cudaMemcpyDeviceToHost), "batch entry output");
@@ -257,6 +261,8 @@ struct Harness {
             entry_same = false;
         }
         if (c.n_q == 1) {
+            ck(cudaMemset(scratch, 0xFF, scratch_bytes), "step entry scratch NaN fill");
+            ck(cudaMemset(attn_new, 0x7F, n * 4), "step entry output fill");
             k::qsa_decode_attn_step(q, pools.view(c.fmt, table), ids, steps, c.cap, s, scratch, attn_new, nullptr);
             ck(cudaDeviceSynchronize(), "step entry sync");
             ck(cudaMemcpy(b.data(), attn_new, n * 4, cudaMemcpyDeviceToHost), "step entry output");
@@ -267,7 +273,6 @@ struct Harness {
         }
         // The Daily's chunk kernel on the same inputs, into NaN-filled scratch, merged by both mergers.
         bool daily_same = true;
-        const size_t scratch_bytes = (size_t) k::qsa_decode_attn_scratch_floats(c.cap, s) * (size_t) c.n_q * 4;
         ck(cudaMemset(scratch, 0xFF, scratch_bytes), "scratch NaN refill");
         k::qsa_decode_attn_chunks_only(q, pools.view(c.fmt, table), ids, steps, c.cap, s, scratch, c.n_q, 1, nullptr);
         for (int v2 = 0; v2 < 2; ++v2) {

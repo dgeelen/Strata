@@ -231,6 +231,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                          SKIP_RETURN_CODE 77)
     set_tests_properties(qsa_merge_daily_parity_daily PROPERTIES ENVIRONMENT "STRATA_ATTN_DAILY=1"
                          SKIP_RETURN_CODE 77)
+    # the INT8 kernel of Turing cards (STRATA_ATTN_V3) at the production entries, on any CUDA card
+    add_test(NAME qsa_merge_daily_parity_v3 COMMAND qsa_merge_daily_parity)
+    set_tests_properties(qsa_merge_daily_parity_v3 PROPERTIES ENVIRONMENT "STRATA_ATTN_DAILY=0;STRATA_ATTN_V3=1"
+                         SKIP_RETURN_CODE 77)
     # the prompt path's block scores on the thread-per-head kernel (Turing) against the warp kernel, bitwise
     add_executable(qsa_scores_parity src/kernels/qsa_scores_parity.cpp)
     target_include_directories(qsa_scores_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
