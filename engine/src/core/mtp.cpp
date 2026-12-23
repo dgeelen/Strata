@@ -323,7 +323,7 @@ MtpDrafter::~MtpDrafter() {
         cudaFree(dense_);
     }
     if (owns_weights_ && experts_) cudaFree(experts_);
-    if (experts_host_) cudaFreeHost(experts_host_);   // the prompt room's host snapshot (the device copy never left)
+    if (experts_host_) cudaFreeHost(experts_host_);   // the experts' host snapshot (experts_snapshot)
     strata::core::qsa_kv_host_release(st_);
     st_.shared_kv.reset();
     kv_arena_.reset();
@@ -1215,24 +1215,32 @@ bool MtpDrafter::experts_lend(std::string& err) {
     const OnDevice on_device(device_);
     if (!idle(err)) return false;
     if (chain_live_) { err = "mtp: a chain is in flight"; return false; }
-    if (experts_host_ == nullptr) {
-        // taken once and kept: the room opens and closes around every long prompt, and a second read of experts.bin
-        // (675 MiB) per prompt is what this avoids
-        if (cudaMallocHost(&experts_host_, (size_t) bytes) != cudaSuccess) {
-            (void) cudaGetLastError();
-            err = "mtp: the 512 experts have no room in pinned host memory (they stay the decode's)";
-            return false;
-        }
-        experts_host_bytes_ = bytes;
-    }
     // The block stays in VRAM, where it is: the prompt path's room slots ARE these bytes (set_ring_room_base), so
-    // this snapshot is what they are worth again once the prompt has read over them.
-    if (cudaMemcpy(experts_host_, experts_, (size_t) bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+    // the snapshot is what they are worth again once the prompt has written over them.
+    if (!experts_snapshot(err)) return false;
+    experts_lent_ = true;
+    return true;
+}
+
+bool MtpDrafter::experts_snapshot(std::string& err) {
+    if (experts_host_ != nullptr) return true;
+    // taken once and kept: a loan opens and closes around every long prompt, and neither a second read of experts.bin
+    // (675 MiB) nor a second copy of bytes that never change is worth it
+    const uint64_t bytes = experts_bytes();
+    void* host = nullptr;
+    if (cudaMallocHost(&host, (size_t) bytes) != cudaSuccess) {
         (void) cudaGetLastError();
+        err = "mtp: the 512 experts have no room in pinned host memory (they stay the decode's)";
+        return false;
+    }
+    if (cudaMemcpy(host, experts_, (size_t) bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cudaFreeHost(host);
         err = "mtp: copying the 512 experts to host memory failed (they stay the decode's)";
         return false;
     }
-    experts_lent_ = true;
+    experts_host_ = host;
+    experts_host_bytes_ = bytes;
     return true;
 }
 
