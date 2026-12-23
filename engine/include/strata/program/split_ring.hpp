@@ -24,7 +24,12 @@ inline int split_ring_slots(const char* env, double res_share) {
 
 /// The number of tail slots of a cache of `slots` slots whose bytes cover `need`.  `offsets` is the cache's per-slot
 /// byte-offset prefix sum (slots + 1 entries, `bytes` = offsets[slots]) or nullptr when every slot is `max_blob` bytes.
-inline int64_t split_lend_slots(int64_t slots, int64_t bytes, const uint64_t* offsets, uint64_t max_blob, uint64_t need) {
+/// `annex`: bytes right after the last slot that the region runs on into (ExpertCache::annex_bytes), so the slots only
+/// hold what is left of `need`.  A region starts at a slot's address, and the callers read 0 slots as "nothing can be
+/// lent", so one that fits the annex whole still takes the last slot.
+inline int64_t split_lend_slots(int64_t slots, int64_t bytes, const uint64_t* offsets, uint64_t max_blob, uint64_t need,
+                                uint64_t annex = 0) {
+    if (annex > 0 && need > 0) need = need > annex ? need - annex : 1;
     if (offsets != nullptr) {
         int64_t k = 0;
         while (k < slots && (uint64_t) (bytes - (int64_t) offsets[slots - k]) < need) ++k;

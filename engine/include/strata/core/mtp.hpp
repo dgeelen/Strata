@@ -135,7 +135,7 @@ public:
     /// blob it stages overwrites an expert.  `experts_lend` copies the block into pinned host memory first (taken
     /// once, so the `experts_reclaim` after the prompt is a DMA and not another read of experts.bin); `reclaim`
     /// copies it back IN PLACE.
-    /// THE BLOCK IS NEVER FREED, NEVER REALLOCATED AND NEVER MOVES: the round and step graphs were captured with its
+    /// ONCE A GRAPH IS CAPTURED THE BLOCK IS NEVER FREED, NEVER REALLOCATED AND NEVER MOVES: the round and step graphs were captured with its
     /// address as the MoE kernel's argument, and lending it in place is what keeps them valid - nothing is dropped
     /// and no round pays a re-capture.
     /// While the experts are lent no decode pass may run: `draft`, `draft_first`, `chain_launch` and `record_rest`
@@ -145,6 +145,16 @@ public:
     bool experts_resident() const { return experts_ != nullptr && !experts_lent_; }
     bool experts_lend(std::string& err);      ///< snapshot to pinned host (the block stays in place)
     bool experts_reclaim(std::string& err);   ///< the snapshot back into the block, at the address it never left
+
+    /// STRATA_MTP_EXPERTS_LEND: the same loan, with the experts at the end of the expert cache's allocation
+    /// (ExpertCache::set_annex_bytes), where the prompt path's own region runs on into them.  `experts_unload` takes the
+    /// snapshot and frees the block `load` made, so that the cache's allocation has its VRAM; `experts_place` puts the
+    /// experts at `dst` (experts_bytes() from before the unload), which stays another owner's memory.  Both only before the
+    /// first pass of this drafter and of any that shares its weights: the graphs keep the address they were captured with.
+    bool experts_unload(std::string& err);
+    bool experts_place(void* dst, std::string& err);
+    /// Reads the block back and compares it with the snapshot, byte for byte (STRATA_PP_VERIFY_RESTORE).
+    bool experts_verify(std::string& err) const;
 
     /// The draft layer's K/V state (read-only: --serve's STRATA_STATE_HASH check hashes it)
     const QsaState& kv_state() const { drain_pending_const(); return st_; }
@@ -313,7 +323,8 @@ private:
     /// (STRATA_MTP_ROOM_MIN), so a decode pass would read the prompt's staged blobs as experts.  Every decode entry
     /// checks this before it launches anything.
     bool decode_ready(std::string& err) const {
-        if (experts_lent_) { err = "mtp: the 512 experts are lent to a prompt (STRATA_MTP_ROOM_MIN)"; return false; }
+        if (experts_ == nullptr) { err = "mtp: the experts are unloaded"; return false; }
+        if (experts_lent_) { err = "mtp: the 512 experts are lent to a prompt (STRATA_MTP_ROOM_MIN, STRATA_MTP_EXPERTS_LEND)"; return false; }
         return true;
     }
     /// The layer's front for T rows at step rows [row0, +T): the embedding, the fc projections, the attention
@@ -447,6 +458,7 @@ private:
     void* experts_host_ = nullptr;
     uint64_t experts_host_bytes_ = 0;
     bool experts_lent_ = false;
+    bool owns_experts_ = true;    ///< false: placed in another owner's memory (experts_place)
     bool experts_snapshot(std::string& err);   ///< experts_host_ filled; nothing writes the experts, so once is enough
     // Slot drafters borrow immutable weights and head; each still owns its state and scratch.
     bool owns_weights_ = true;

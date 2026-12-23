@@ -55859,6 +55859,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MTP_EXPERTS_LEND",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 12781,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1351"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "opt-in: the draft layer's experts at the end of the expert cache's allocation, lent to the prompt path before cache slots, so a small card reads prompts in larger chunks; needs --serve, one GPU, no --batch; without --mtp it does nothing. [src/program/generate.cpp]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_FAST_PROB_SAMPLE",
    "backends": [
     "cuda"

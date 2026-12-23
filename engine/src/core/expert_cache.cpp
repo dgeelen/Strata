@@ -622,7 +622,11 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         return false;
     }
 
-    const uint64_t want = (uint64_t) n_slots * (uint64_t) blob_bytes;
+    if (annex_req_ > 0 && (seg_req_ > 0 || (g_cache_vmm && vmm_available()))) {
+        err = "ExpertCache: an annex needs a cache in one allocation, not one whose end can be unmapped (--vram-elastic, the elastic K/V)";
+        return false;
+    }
+    const uint64_t want = (uint64_t) n_slots * (uint64_t) blob_bytes + (uint64_t) annex_req_;
 
     // ---- **THE ALLOCATION IS CHECKED AGAINST THE CARD, NOT AGAINST THE REQUEST.**
     //
@@ -696,6 +700,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     }
 
     residency_.assign((size_t) (n_layers * n_expert), kNotResident);
+    annex_ = annex_req_;
     slots_ = n_slots;
     live_slots_ = n_slots;
     n_layers_ = n_layers;
@@ -764,6 +769,7 @@ void ExpertCache::close() {
 #endif
     off_.clear();
     guard_ = 0;
+    annex_ = 0;
     if (!segs_.empty()) {
         release_segmented();
     } else if (vmm_) {

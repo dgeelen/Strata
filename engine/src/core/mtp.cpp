@@ -322,7 +322,7 @@ MtpDrafter::~MtpDrafter() {
             if (t.kind == "q8_0") strata::kernels::native_q8_0_sm60_release(dense_ + t.off);
         cudaFree(dense_);
     }
-    if (owns_weights_ && experts_) cudaFree(experts_);
+    if (owns_weights_ && owns_experts_ && experts_) cudaFree(experts_);
     if (experts_host_) cudaFreeHost(experts_host_);   // the experts' host snapshot (experts_snapshot)
     strata::core::qsa_kv_host_release(st_);
     st_.shared_kv.reset();
@@ -1215,8 +1215,8 @@ bool MtpDrafter::experts_lend(std::string& err) {
     const OnDevice on_device(device_);
     if (!idle(err)) return false;
     if (chain_live_) { err = "mtp: a chain is in flight"; return false; }
-    // The block stays in VRAM, where it is: the prompt path's room slots ARE these bytes (set_ring_room_base), so
-    // the snapshot is what they are worth again once the prompt has written over them.
+    // The block stays in VRAM, where it is: the prompt path's buffers ARE these bytes (its room slots, set_ring_room_base,
+    // or the end of its loan), so the snapshot is what they are worth again once the prompt has written over them.
     if (!experts_snapshot(err)) return false;
     experts_lent_ = true;
     return true;
@@ -1244,6 +1244,32 @@ bool MtpDrafter::experts_snapshot(std::string& err) {
     return true;
 }
 
+bool MtpDrafter::experts_unload(std::string& err) {
+    if (experts_bytes() == 0) { err = "mtp: no experts of this drafter's own to unload"; return false; }
+    if (!owns_experts_ || experts_lent_) { err = "mtp: the experts are placed or lent already"; return false; }
+    const OnDevice on_device(device_);
+    if (!idle(err) || !experts_snapshot(err)) return false;
+    (void) cudaFree(experts_);
+    experts_ = nullptr;
+    return true;
+}
+
+bool MtpDrafter::experts_place(void* dst, std::string& err) {
+    if (dst == nullptr || experts_ != nullptr || experts_host_ == nullptr) {
+        err = "mtp: experts_place needs a destination and experts that experts_unload took out";
+        return false;
+    }
+    const OnDevice on_device(device_);
+    if (cudaMemcpy(dst, experts_host_, (size_t) experts_host_bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "mtp: copying the experts to their place in the expert cache failed";
+        return false;
+    }
+    experts_ = (uint8_t*) dst;
+    owns_experts_ = false;
+    return true;
+}
+
 bool MtpDrafter::experts_reclaim(std::string& err) {
     if (!experts_lent_) return true;
     const OnDevice on_device(device_);
@@ -1255,6 +1281,19 @@ bool MtpDrafter::experts_reclaim(std::string& err) {
         return false;
     }
     experts_lent_ = false;
+    return true;
+}
+
+bool MtpDrafter::experts_verify(std::string& err) const {
+    if (!experts_resident() || experts_host_ == nullptr) { err = "mtp: no experts in VRAM, or no snapshot, to compare"; return false; }
+    const OnDevice on_device(device_);
+    std::vector<uint8_t> back((size_t) experts_host_bytes_);
+    if (cudaMemcpy(back.data(), experts_, back.size(), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "mtp: reading the experts back failed";
+        return false;
+    }
+    if (std::memcmp(back.data(), experts_host_, back.size()) != 0) { err = "mtp: the experts differ from their snapshot"; return false; }
     return true;
 }
 

@@ -182,6 +182,7 @@
 #endif
 #include "strata/prefill/share_rules.hpp"
 #include "strata/platform/host_limits.hpp"
+#include "strata/program/mtp_experts_lend.hpp"
 #include "strata/program/split_ring.hpp"
 #include "strata/program/batch_window_planner.hpp"
 #include "strata/program/prefill_plan.hpp"
@@ -12770,6 +12771,45 @@ int main(int argc, char** argv) {
             xcache.set_segment_bytes(o.vram_segment_mib << 20);
         }
     }
+    // STRATA_MTP_EXPERTS_LEND=1 (opt-in): the draft layer's experts at the end of the expert cache's allocation, so that a
+    // prompt's loan runs on from the last slots into them.  Only the decode reads them (the prompt runs the layer's dense
+    // tensors and its K/V), so the prompt path gets that much more room for its chunk without a slot less for the decode.
+    // The cache's size was chosen with those experts in VRAM, and they give up their own block just before it is opened.
+    bool mtp_annex = false;
+    {
+        namespace lend = strata::program::mtp_experts_lend;
+        const char* on = ::strata::program::RuntimeConfig::value("STRATA_MTP_EXPERTS_LEND");
+        const char* room = ::strata::program::RuntimeConfig::value("STRATA_MTP_ROOM_MIN");
+        int cache_dev = 0;
+        (void) cudaGetDevice(&cache_dev);
+        lend::Config cfg;
+        cfg.env_on = on != nullptr && std::atoi(on) != 0;
+        cfg.mtp = !o.mtp.empty();
+        cfg.serve = o.serve;
+        cfg.batch = (int) o.batch;
+        cfg.experts_bytes = mtp.experts_bytes();
+        cfg.one_gpu = !multi_gpu && stages.empty() && o.peer_device < 0 && mtp.device() == cache_dev &&
+                      std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; });
+        cfg.loan = o.expert_cache > 0 && pf_borrow;
+        cfg.prefill_head_alias = o.prefill_head_alias;
+        cfg.elastic_cache = o.vram_elastic || strata::core::qsa_kv_elastic();
+        cfg.mtp_room = room != nullptr && room[0] != '\0';
+        const lend::Decision decision = lend::evaluate(cfg);
+        if (decision.notice != nullptr) std::fprintf(stderr, "strata generate: STRATA_MTP_EXPERTS_LEND: %s\n", decision.notice);
+        if (decision.refusal != nullptr) {
+            std::fprintf(stderr, "strata generate: STRATA_MTP_EXPERTS_LEND is unavailable: %s\n", decision.refusal);
+            return 2;
+        }
+        mtp_annex = decision.active;
+    }
+    if (mtp_annex) {
+        const uint64_t bytes = mtp.experts_bytes();
+        if (!mtp.experts_unload(err)) {
+            std::fprintf(stderr, "strata generate: STRATA_MTP_EXPERTS_LEND: %s\n", err.c_str());
+            return 1;
+        }
+        xcache.set_annex_bytes((int64_t) bytes);
+    }
     // STRATA_MMQ_DIRECT: the guard after each sized slot (kept across the retry loop's close/open)
     xcache.set_slot_guard(slot_guard);
     if (slot_guard > 0 && o.expert_cache > 0) {
@@ -12893,6 +12933,20 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
                                  "page file lets it use more of the free VRAM\n",
                          o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
+        if (mtp_annex) {
+            if (!xcache.valid()) {   // shrunk to nothing above, and the experts have no other place
+                std::fprintf(stderr, "strata generate: STRATA_MTP_EXPERTS_LEND: the VRAM left no room for an expert cache, "
+                                     "which holds the draft layer's experts\n");
+                return 1;
+            }
+            if (!mtp.experts_place(xcache.annex(), err)) {
+                std::fprintf(stderr, "strata generate: STRATA_MTP_EXPERTS_LEND: %s\n", err.c_str());
+                return 1;
+            }
+            std::fprintf(stderr, "strata generate: the draft layer's experts (%lld MiB) are at the end of the expert cache's "
+                                 "memory: a prompt borrows them before it borrows slots (STRATA_MTP_EXPERTS_LEND)\n",
+                         (long long) (xcache.annex_bytes() >> 20));
+        }
         if (pf_alias_nb_ring_set && g.n_layers > 0 && g.n_expert > 0 &&
             (int64_t) xcache.slots() < g.n_layers * g.n_expert) {
             strata::prefill::Prefill::set_ring_override(0);
@@ -14873,14 +14927,9 @@ int main(int argc, char** argv) {
     // bytes -> slots for CUDA0's cache: exact when it knows its per-slot offsets (a native pack's blobs differ
     // per layer), otherwise max_blob each.
     auto slots_from_bytes = [&](uint64_t need) -> int64_t {
-        const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
-        int64_t k = (int64_t) ((need + (uint64_t) blob - 1) / (uint64_t) blob);
-        if (xcache.slot_offsets() != nullptr) {   // sized slots: take slots from the end until they hold `need`
-            k = 0;
-            while (k < xcache.slots() &&
-                   (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[xcache.slots() - k]) < need) ++k;
-        }
-        return k;
+        return strata::program::split_lend_slots(xcache.slots(), xcache.bytes(), xcache.slot_offsets(),
+                                                 (uint64_t) strata::kernels::cpu::expert_layout().max_blob, need,
+                                                 (uint64_t) xcache.annex_bytes());
     };
     // ...and its inverse, for the ring's room: the bytes the cache's last `k` slots hold.  k can arrive <= 0: the
     // caller's lend budget is `min(slots - 128, pct * slots / 100)` and goes negative on a cache smaller than 128
@@ -14888,8 +14937,8 @@ int main(int argc, char** argv) {
     auto bytes_from_slots = [&](int64_t k) -> uint64_t {
         if (k <= 0) return 0;
         if (xcache.slot_offsets() != nullptr)
-            return (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[xcache.slots() - k]);
-        return (uint64_t) k * (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
+            return (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[xcache.slots() - k]) + (uint64_t) xcache.annex_bytes();
+        return (uint64_t) k * (uint64_t) strata::kernels::cpu::expert_layout().max_blob + (uint64_t) xcache.annex_bytes();
     };
     auto lend_slots = [&](int64_t c) -> int64_t {
         return slots_from_bytes(strata::prefill::Prefill::bytes_needed(g, ss, c, srcp != nullptr));
@@ -16723,7 +16772,8 @@ int main(int argc, char** argv) {
         // per layer), otherwise max_blob each.
         auto cache_slots_for = [&](const strata::core::ExpertCache& xc, uint64_t need) -> int64_t {
             return strata::program::split_lend_slots(xc.slots(), xc.bytes(), xc.slot_offsets(),
-                                                     (uint64_t) strata::kernels::cpu::expert_layout().max_blob, need);
+                                                     (uint64_t) strata::kernels::cpu::expert_layout().max_blob, need,
+                                                     (uint64_t) xc.annex_bytes());
         };
         auto on_part_device = [](int dev) { return strata::core::OnDevice(dev); };
         // `tail` (>= 0): the lent fused layout's MMQ tail in tokens (loan_rules.hpp); -1: today's floor - 1
@@ -16734,9 +16784,10 @@ int main(int argc, char** argv) {
         };
         auto part_bytes = [&](const PfPart& p, int32_t first) -> uint64_t {
             strata::core::ExpertCache& xc = *p.cache;
-            return xc.slot_offsets() ? (uint64_t) (xc.bytes() - (int64_t) xc.slot_offsets()[first])
-                                     : (uint64_t) (xc.slots() - first) *
-                                           (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
+            return (uint64_t) xc.annex_bytes() +
+                   (xc.slot_offsets() ? (uint64_t) (xc.bytes() - (int64_t) xc.slot_offsets()[first])
+                                      : (uint64_t) (xc.slots() - first) *
+                                            (uint64_t) strata::kernels::cpu::expert_layout().max_blob);
         };
         // #340: a layer split whose caches already hold most experts streams few of them through the prompt path, so
         // the 384-slot ring (sized for a card that streams nearly every expert of a chunk) only makes every stage's
@@ -16798,7 +16849,7 @@ int main(int argc, char** argv) {
                 for (const PfPart& p : pf_parts) {
                     if (only != nullptr && &p != only) continue;
                     // clamped at 0: a cache under 128 slots has a negative lend budget, and `slots - budget` is
-                    // then `slots`, which is off_[slots] - the end of the prefix sum, so that cache lends 0 bytes
+                    // then `slots`, which is off_[slots] - the end of the prefix sum, so that cache lends 0 slots
                     // rather than reading one entry past its offsets
                     const int64_t budget = std::max<int64_t>(0, std::min(p.cache->slots() - g_lend_keep,
                                                                         kAutoLendPct * p.cache->slots() / 100));
@@ -17014,7 +17065,7 @@ int main(int argc, char** argv) {
                             const int64_t k = part_slots(p, c);
                             if (k <= 0) continue;
                             slots += k;
-                            bytes += part_bytes(p, (int32_t) (p.cache->slots() - k));
+                            bytes += part_bytes(p, (int32_t) (p.cache->slots() - k)) - (uint64_t) p.cache->annex_bytes();   // displaced: slots only
                         }
                     },
                     [&](int64_t c) { return ring_room(c, nullptr, cap0); }, restore_ring);
@@ -17063,7 +17114,7 @@ int main(int argc, char** argv) {
                                     const int64_t k = part_slots(p, c, pf_fit_tail);
                                     if (k <= 0) continue;
                                     slots += k;
-                                    bytes += part_bytes(p, (int32_t) (p.cache->slots() - k));
+                                    bytes += part_bytes(p, (int32_t) (p.cache->slots() - k)) - (uint64_t) p.cache->annex_bytes();   // displaced: slots only
                                 }
                             },
                             [&](int64_t c) { return ring_room(c, nullptr, cap1); }, restore1);
@@ -29870,13 +29921,13 @@ int main(int argc, char** argv) {
                 }
                 return true;
             };
+            static const bool verify_restore = [] {
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_PP_VERIFY_RESTORE");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
             auto refill_wait = [&](PfPart& p, std::string& e) -> bool {
                 const strata::core::OnDevice on(p.dev);
                 if (!p.cache->sync_queued(e)) return false;
-                static const bool verify_restore = [] {
-                    const char* v = ::strata::program::RuntimeConfig::value("STRATA_PP_VERIFY_RESTORE");
-                    return v != nullptr && std::atoi(v) != 0;
-                }();
                 if (verify_restore && p.cache != nullptr && !p.lent.empty()) {
                     const auto& vlay = strata::kernels::cpu::expert_layout();
                     int64_t bad = 0;
@@ -29955,6 +30006,13 @@ int main(int argc, char** argv) {
                 } else {
                     for (PfPart& p : pf_parts)
                         if (!p.lent.empty() && !refill_one(p, e)) return false;
+                }
+                if (mtp_annex && !mtp.experts_resident()) {   // the end of the loan (`lend`): no prompt pass may still use it
+                    if (!sp.idle(e) || !mtp.experts_reclaim(e)) return false;
+                    if (verify_restore) {
+                        if (!mtp.experts_verify(e)) return false;
+                        std::fprintf(stderr, "strata pp-pool verify: the draft layer's experts are back byte for byte\n");
+                    }
                 }
                 if (n_parts > 0) res_upload();
                 if (trace && n_parts > 0) {
@@ -30197,6 +30255,9 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (p.sp != nullptr) p.sp->reset_borrow_tracking();
+                    // STRATA_MTP_EXPERTS_LEND: the region ends in the draft layer's experts; from here to `refill` a decode pass
+                    // of that layer is refused
+                    if (p.cache->annex_bytes() > 0 && !mtp.experts_lend(e)) return false;
                     for (int64_t l = p.lb; l < p.le; ++l)              // THIS participant's layers only
                         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                             const size_t i = (size_t) (l * g.n_expert + ex);
