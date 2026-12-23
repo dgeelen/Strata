@@ -6,10 +6,10 @@
 // The activations are quantized per 32 values to int8 inside the call, so the two agree to the int8 error (relative RMS checked below 1e-2;
 // about 3e-3 measured).  Per covered call: the call says it ran, every written value is finite, rows past T keep their NaN pattern, and a second
 // run gives the same bits.  Formats: IQ4_XS, Q5_K, Q6_K, Q8_0, IQ4_NL (the dense types of the GGUF packs) and Q5_0, Q5_1, Q2_0 (the other types it takes); shapes of Qwen4-35B-A3B's
-// projections, one token, a strided X, token counts around the tiles' edges.  The tile: a projection of 96 tokens or more in the formats of the GGUF
+// projections, one token, a strided X, token counts around the tiles' edges.  The tile: a projection in the formats of the GGUF
 // packs' large projections (IQ4_XS, Q5_K, Q8_0), N a multiple of 128 and K of 256, every weight row aligned to 16 bytes, runs on the dense kernel where i8_dense_rule.hpp finds it faster (CUDA;
-// native_expert_i8_last_launch's tile 9); with other weights on the experts' 128 x 128 tile (8), and where a block may have less shared memory than
-// these need on a smaller one.  Not covered (false, nothing written): N not a multiple of 64, K not a multiple of 128,
+// native_expert_i8_last_launch's tile 9); otherwise from 96 tokens on the experts' 128 x 128 tile (8), below on their small tiles (2-4), and where a
+// block may have less shared memory than these need on a smaller one.  Not covered (false, nothing written): N not a multiple of 64, K not a multiple of 128,
 // a K that splits a super-block, Q4_K, a type the kernel has no decoder for.
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -336,12 +336,15 @@ int main() {
         // token counts around the dense kernel's tiles (144 tokens for Q5_K, 192 for the others) and its warps' shares of them
         for (const int64_t T : {96, 144, 145, 192, 193, 385}) check(f, T, 2048, 512, 512, rng, s);
         check(f, 96, 128, 512, 512, rng, s);    // one row of blocks on the dense kernel
+        for (const int64_t T : {1, 20, 33, 72, 95}) check(f, T, 2048, 512, 512, rng, s);   // under 96 tokens, where i8_dense_rule.hpp picks either kernel
         check(f, 200, 256, 512, 512, rng, s);   // few outputs: Q5_K on the dense kernel, the others on the experts'
         check(f, 200, 2048, 8192, 8192 + 32, rng, s);   // the hyper-connection down's length, a strided X
         check(f, 200, 4096, 256, 256, rng, s);         // the hyper-connection up's, one super-block a row
         check_tile(f, 200, 2048, 2048, 0, 0, kDenseTile, s);
         check_tile(f, 96, 128, 512, 0, 0, kDenseTile, s);
         check_tile(f, 95, 128, 512, 0, 0, 4, s);
+        check_tile(f, 20, 2048, 512, 0, 0, kDenseTile, s);
+        check_tile(f, 8, 2048, 512, 0, 0, f.type == 13 ? kDenseTile : 2, s);   // IQ4_XS and Q8_0 keep the small tile below 20 tokens
         check_tile(f, 200, 2048, 8192, 0, 0, kDenseTile, s);
         check_tile(f, 200, 256, 512, 0, 0, f.type == 13 ? kDenseTile : kExpertTile, s);   // few outputs: i8_dense_rule.hpp
         check_tile(f, 96, 128, 256, 0, 0, f.type == 23 ? kExpertTile : kDenseTile, s);   // an IQ4_XS row of one block is 136 bytes: not 16-byte aligned
