@@ -43,6 +43,14 @@ int main() {
     CHECK(split_lend_slots(1000, 1000 * 100, nullptr, 100, 100) == 1);
     CHECK(split_lend_slots(1000, 1000 * 100, nullptr, 100, 101) == 2);
     CHECK(split_lend_slots(1000, 0, nullptr, 0, 500) == 0);   // no blob size: nothing to count
+    // an annex: bytes past the last slot that the loan runs on into, so only what they do not hold takes slots
+    CHECK(split_lend_slots(1000, 1000 * 100, nullptr, 100, 500, 0) == 5);
+    CHECK(split_lend_slots(1000, 1000 * 100, nullptr, 100, 500, 300) == 2);
+    CHECK(split_lend_slots(1000, 1000 * 100, nullptr, 100, 501, 300) == 3);
+    // a loan starts at a slot's address, and 0 slots means "nothing can be lent": one that fits the annex takes one
+    CHECK(split_lend_slots(1000, 1000 * 100, nullptr, 100, 300, 300) == 1);
+    CHECK(split_lend_slots(1000, 1000 * 100, nullptr, 100, 1, 300) == 1);
+    CHECK(split_lend_slots(1000, 1000 * 100, nullptr, 100, 0, 300) == 0);
     {
         const std::vector<uint64_t> off = make_offsets(50);
         const int64_t bytes = (int64_t) off.back();
@@ -52,6 +60,10 @@ int main() {
         CHECK(split_lend_slots(50, bytes, off.data(), 3600000, last + 1) == 2);
         CHECK(split_lend_slots(50, bytes, off.data(), 3600000, off[50]) == 50);
         CHECK(split_lend_slots(50, bytes, off.data(), 3600000, off[50] + 1) == 50);   // never past the cache
+        CHECK(split_lend_slots(50, bytes, off.data(), 3600000, last + 700, 700) == 1);
+        CHECK(split_lend_slots(50, bytes, off.data(), 3600000, last + 701, 700) == 2);
+        CHECK(split_lend_slots(50, bytes, off.data(), 3600000, 700, 700) == 1);
+        CHECK(split_lend_slots(50, bytes, off.data(), 3600000, 0, 700) == 0);
     }
 
     // 3. the order: the RAM copy's lend region and the borrow must be sized with the SAME ring.  The need of a chunk is

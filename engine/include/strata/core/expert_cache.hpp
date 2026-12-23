@@ -203,6 +203,15 @@ public:
     const uint8_t* device_slot(int32_t slot) const;
     size_t slot_capacity(int32_t slot) const;
 
+    /// Bytes for another owner in the same allocation, right after the last slot: the draft layer's experts
+    /// (STRATA_MTP_EXPERTS_LEND, MtpDrafter::experts_place).  A prompt's loan is one range that starts at a slot and ends
+    /// where the allocation ends, so with an annex it runs on into those bytes and takes fewer slots.  Asked for before
+    /// `open` / `open_sized`, kept by `close`; no slot, no residency and no byte count of this class includes it.  A cache
+    /// whose end can be unmapped (`set_segment_bytes`, `set_vmm`) refuses one at `open`.
+    void set_annex_bytes(int64_t bytes) { annex_req_ = bytes > 0 ? bytes : 0; }
+    int64_t annex_bytes() const { return annex_; }
+    uint8_t* annex() const { return annex_ > 0 ? base_ + slot_end(slots_) : nullptr; }
+
     /// Zeros up to 512 boundary bytes at the start of `first_lent_slot` after a prefill loan ends, so vectorized
     /// row-padded quantized kernels reading the tail of `first_lent_slot - 1` never overread leftover NaN scratch.
     bool scrub_loan_boundary(int32_t first_lent_slot, std::string& err, void* stream = nullptr);
@@ -278,6 +287,8 @@ private:
     int64_t seg_req_ = 0;               ///< #533: the segment size asked for (0: one cudaMalloc)
     int64_t guard_req_ = 0;             ///< STRATA_MMQ_DIRECT: bytes kept after each sized slot's blob (set_slot_guard)
     int64_t guard_ = 0;                 ///< ...the guard open_sized applied to the open slots (0: none)
+    int64_t annex_req_ = 0;             ///< set_annex_bytes: what the next open adds after the slots
+    int64_t annex_ = 0;                 ///< ...what the open arena has there
     int64_t seg_ = 0;                   ///< #533: the segment size used (a multiple of the driver's granularity)
     uint64_t reserved_ = 0;             ///< #533: the reserved address range's size
     std::vector<unsigned long long> segs_;   ///< #533: each segment's physical handle (0: unmapped)
