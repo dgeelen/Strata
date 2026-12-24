@@ -54,13 +54,14 @@ size_t block_bytes(int type) {
         case 12: return 144;   // Q4_K
         case 13: return 176;   // Q5_K
         case 14: return 210;   // Q6_K
+        case 23: return 136;   // IQ4_XS
         case 7: return 24;     // Q5_1
         case 8: return 34;     // Q8_0
         case 6: return 22;     // Q5_0
         default: return 0;
     }
 }
-int block_values(int type) { return type == 12 || type == 13 || type == 14 ? 256 : 32; }
+int block_values(int type) { return type == 12 || type == 13 || type == 14 || type == 23 ? 256 : 32; }
 
 // scales / mins of every block get small finite f16 values (0x2e66 = ~0.1); the rest stays random
 void fix_scales(uint8_t* base, size_t rows, size_t row_bytes, int type, int n) {
