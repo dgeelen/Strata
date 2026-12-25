@@ -1227,7 +1227,7 @@ inline bool hc_upmix() {
 #endif
 }
 // STRATA_HC_DP4A=1 (opt-in, read once): the hyper-connection read's down / up projections on the int8 dp4a down kernel
-// (Gemm::native_i8), straight from the Q8_0 copies STRATA_HC_Q8 keeps (WeightRef::hc_q8): no dequantization to BF16 per half and no
+// (Gemm::native_i8), straight from the copies STRATA_HC_Q8 keeps (WeightRef::hc_q8, hc_type): no dequantization to BF16 per half and no
 // BF16 GEMM.  For cards whose dp4a outruns their matrix units (GTX 16xx).  CUDA only.
 inline bool hc_dp4a() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HC_DP4A"); return e != nullptr && std::atoi(e) != 0; }();
@@ -4931,12 +4931,12 @@ bool hc_dp4a_ready(const core::WeightRef* wd, const core::WeightRef* wu, bool lo
     }
     return true;
 }
-// Y = X W^T for a hyper-connection projection, from its Q8_0 copy.  X is BF16 unless x_f16: that holds on CUDA, the only build
-// native_i8 runs on (HIP's FP16 prompt path writes FP16 without x_f16, and there the call fails here).
+// Y = X W^T for a hyper-connection projection, from its copy (Q8_0, or IQ4_XS under STRATA_HC_IQ4XS=1).
+// X is BF16 unless x_f16: that holds on CUDA, the only build native_i8 runs on (HIP's FP16 prompt path writes FP16 without x_f16, and there the call fails here).
 bool hc_i8_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, bool x_f16, float* Y, int64_t T, int64_t ldx, const std::string& name,
                 std::string& err) {
     const bool ct = g_cold.begin();
-    if (!gm.native_i8(X, !x_f16, 8, w->hc_q8, Y, T, w->ne1, w->ne0, ldx)) {
+    if (!gm.native_i8(X, !x_f16, w->hc_type, w->hc_q8, Y, T, w->ne1, w->ne0, ldx)) {
         err = "prefill: STRATA_HC_DP4A could not run " + name + " on the int8 kernel";
         return false;
     }
@@ -6479,7 +6479,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                                       *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                 if (!wn || !wd || !wu || !wi) return false;
-                const bool hc_i8 = hc_dp4a();   // STRATA_HC_DP4A: down / up from the Q8_0 copies on the int8 kernel
+                const bool hc_i8 = hc_dp4a();   // STRATA_HC_DP4A: down / up from their copies on the int8 kernel
                 if (hc_i8 && !hc_dp4a_ready(wd, wu, m.xn16_lo || m.lo16_lo, v.name(sd.c_str()), err)) return false;
                 // STRATA_HC_Q8 without a bf16 copy: this path's GEMMs read bf16, so the matrices are dequantized per half
                 core::WeightRef wd_q8, wu_q8;
@@ -13134,7 +13134,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                                           *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                     if (!wn || !wd || !wu || !wi) return false;
-                    const bool hc_i8 = hc_dp4a();   // STRATA_HC_DP4A: down / up from the Q8_0 copies on the int8 kernel
+                    const bool hc_i8 = hc_dp4a();   // STRATA_HC_DP4A: down / up from their copies on the int8 kernel
                     if (hc_i8 && !hc_dp4a_ready(wd, wu, m.xn16_lo || m.lo16_lo, v.name(sd.c_str()), err)) return false;
                     // STRATA_HC_Q8 without a bf16 copy (0.2.2's run_impl): this path's GEMMs read bf16, so the matrices
                     // are dequantized per half

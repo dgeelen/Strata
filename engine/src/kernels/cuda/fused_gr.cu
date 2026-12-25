@@ -11,6 +11,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/fused_gr_iq4xs.hpp"
 #include "../../backends/cuda/dense.hpp"
 #include <stdexcept>
 #include "strata/kernels/dense_i8_tc.hpp"
@@ -11274,6 +11275,16 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 bool fused_gr_read_planned(cuda_provider::GrSchedule schedule,const FusedGrArgs* a,int n_tok,
                           float* xn_scratch,void* stream,unsigned long long* stamp_buf,int stamp_i0) {
     (void)schedule;
+#if !defined(STRATA_USE_HIP)
+    if (a != nullptr && n_tok >= 1 && a[0].q8_type == 23) {   // ahead of every read that takes q8_down / q8_up for Q8_0
+        bool images = true;
+        for (int t0 = 0; t0 < n_tok; t0 += kFusedGrMaxT)
+            images &= fused_gr_read_iq4xs(a + t0, n_tok - t0 < kFusedGrMaxT ? n_tok - t0 : kFusedGrMaxT,
+                                          xn_scratch + (size_t) t0 * (D + kFusedGrScratchPad), stream,
+                                          t0 == 0 ? stamp_buf : nullptr, stamp_i0);
+        return images;
+    }
+#endif
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (n_tok >= strata::core::r9700_q4_dense_wmma_min_t() && n_tok <= kFusedGrWideT && a != nullptr && xn_scratch != nullptr &&
         (strata::core::r9700_q4_hc_wmma() || strata::core::r9700_q4_hc_fp16x2())) {

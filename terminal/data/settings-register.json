@@ -21729,7 +21729,35 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "prefill",
-   "note": "opt-in: the hyper-connection read's down / up projections in the prompt path on the int8 dp4a down kernel (Gemm::native_i8, activations to int8 per 32 values, BF16 read as BF16), straight from STRATA_HC_Q8's Q8_0 copies (needs STRATA_HC_Q8=1; refused with STRATA_PREFILL_BF16X2). For cards whose dp4a outruns their matrix units (GTX 16xx). CUDA only. [src/prefill/prefill.cpp]",
+   "note": "opt-in: the hyper-connection read's down / up projections in the prompt path on the int8 dp4a down kernel (Gemm::native_i8, activations to int8 per 32 values, BF16 read as BF16), straight from STRATA_HC_Q8's copies (needs STRATA_HC_Q8=1; refused with STRATA_PREFILL_BF16X2). For cards whose dp4a outruns their matrix units (GTX 16xx). CUDA only. [src/prefill/prefill.cpp]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HC_IQ4XS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/native_dense.cpp",
+     "line": 126,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "opt-in: the layers' hyper-connection down / up projections stay in the GGUF's IQ4_XS, half the VRAM of STRATA_HC_Q8's Q8_0 copies, with a read of their own for the verify window (fused_gr_iq4xs.cu); projections the GGUF holds in another format keep their Q8_0 copy. Needs STRATA_HC_Q8=1; refused with STRATA_HC_SOA128, STRATA_HC_Q8_INJECT and for shapes without 256-wide low rank. CUDA only. [src/core/native_dense.cpp]",
    "retire_after": "",
    "retired_in": ""
   },

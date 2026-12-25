@@ -93,6 +93,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/kv_stream.cu
                           src/kernels/cuda/kv_q4.cu
                           src/kernels/cuda/fused_gr.cu
+                          $<$<BOOL:${STRATA_ENABLE_CUDA}>:src/kernels/cuda/fused_gr_iq4xs.cu>
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
@@ -461,6 +462,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(native_dense_price_test PRIVATE strata_engine)
     add_test(NAME native_dense_price_test COMMAND native_dense_price_test)
     set_tests_properties(native_dense_price_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    if(STRATA_ENABLE_CUDA)
+      # STRATA_HC_IQ4XS: what is kept in IQ4_XS, its price, its BF16 view, and what is refused (a process each: read once)
+      add_executable(native_dense_hc_iq4xs_test tests/core/native_dense_hc_iq4xs_test.cpp)
+      target_link_libraries(native_dense_hc_iq4xs_test PRIVATE strata_engine)
+      foreach(_case kept off no-q8 inject)
+        add_test(NAME native_dense_hc_iq4xs_${_case} COMMAND native_dense_hc_iq4xs_test ${_case})
+        set_tests_properties(native_dense_hc_iq4xs_${_case} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      endforeach()
+    endif()
     # which GGUFs carry the hyper-connection projections as Q8_0 and the default rule STRATA_HC_Q8 follows from it (no device needed)
     add_executable(native_dense_hc_default_test tests/core/native_dense_hc_default_test.cpp)
     target_link_libraries(native_dense_hc_default_test PRIVATE strata_engine)
@@ -1205,6 +1215,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(fused_gr_bench src/kernels/fused_gr_bench.cpp)
   target_include_directories(fused_gr_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(fused_gr_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  if(STRATA_ENABLE_CUDA)
+    add_executable(fused_gr_iq4xs_parity src/kernels/fused_gr_iq4xs_parity.cpp)
+    target_include_directories(fused_gr_iq4xs_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(fused_gr_iq4xs_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME fused_gr_iq4xs_parity COMMAND fused_gr_iq4xs_parity)
+    set_tests_properties(fused_gr_iq4xs_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
     # #6714 / #6713: the Q8_0 hyper-connection Tensor Core reads (sm_80+) on a real card; a trapping kernel or a wrong read fails the test
     # (it also runs clean under compute-sanitizer --tool memcheck). 1 iteration, T = 1..8.

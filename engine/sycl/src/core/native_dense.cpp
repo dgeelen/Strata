@@ -316,6 +316,9 @@ bool NativeDense::load(const std::vector<std::string> &shards,
         return l < layer_lo || l >= layer_hi;
     };
     if (scratch_ || !weights_.empty()) { err = "native dense: already loaded"; return false; }
+    if (const char* v = std::getenv("STRATA_HC_IQ4XS"); v != nullptr && v[0] == '1') {
+        err = "native dense: STRATA_HC_IQ4XS=1 is CUDA only"; return false;
+    }
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
     try {
         std::vector<Pending> pending;
