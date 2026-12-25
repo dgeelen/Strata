@@ -30,4 +30,12 @@ void q50_512_down_rows(const uint8_t*, size_t, int, const void* const*, int, flo
     strata::metal_engine::missing("strata::kernels::cpu::q50_512_down_rows");
 }
 
+// the IQ4_XS rows for AVX-512 without VNNI (iq4xs_avx512bw.cpp): iq4xs512bw_ok() in native_expert.cpp answers no on arm64
+void iq4xs512bw_gu_rows(const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+    strata::metal_engine::missing("strata::kernels::cpu::iq4xs512bw_gu_rows");
+}
+void iq4xs512bw_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    strata::metal_engine::missing("strata::kernels::cpu::iq4xs512bw_rows");
+}
+
 }  // namespace strata::kernels::cpu

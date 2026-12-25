@@ -508,7 +508,8 @@ macro(strata_cpu_native_experts)
     target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
                                              src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp
                                              src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp
-                                             src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp)
+                                             src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp
+                                             src/kernels/cpu/iq4xs_avx512bw.cpp)
   else()
     # the trellis dispatcher alone (the DeepSeek engine's CPU lane and Gyro): tq_cpu.cpp runs its scalar rows when the x86 units are
     # not compiled (the Metal build does the same)
@@ -527,6 +528,8 @@ macro(strata_cpu_native_experts)
       set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
       set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     endif()
+    # IQ4_XS rows for the AVX-512 CPUs without VNNI: no extra flags, so that Clang refuses an intrinsic those CPUs lack
+    set_source_files_properties(src/kernels/cpu/iq4xs_avx512bw.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
@@ -552,6 +555,8 @@ macro(strata_cpu_native_experts)
   else()
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mbmi2;-mf16c;-mfma")
+    set_source_files_properties(src/kernels/cpu/iq4xs_avx512bw.cpp PROPERTIES COMPILE_OPTIONS
+                                "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mf16c;-mfma")
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
@@ -668,6 +673,15 @@ macro(strata_cpu_native_experts)
   if(STRATA_BUILD_TESTS)
     add_test(NAME iq512_gather_parity_scalar COMMAND ${CMAKE_COMMAND} -E env STRATA_IQ_GATHER=0 $<TARGET_FILE:iq512_gather_parity>)
     add_test(NAME iq512_gather_parity_gather COMMAND ${CMAKE_COMMAND} -E env STRATA_IQ_GATHER=1 $<TARGET_FILE:iq512_gather_parity>)
+  endif()
+  # the IQ4_XS rows for AVX-512 CPUs without VNNI, and the pool's rows on such a CPU, against ggml-cpu's one-token dot bit for bit;
+  # --bench: their speed (SKIP, rc 77, on any other CPU)
+  add_executable(iq4xs_avx512bw_parity src/kernels/cpu/iq4xs_avx512bw_parity.cpp)
+  target_link_libraries(iq4xs_avx512bw_parity PRIVATE strata_kernels_cpu)
+  if(STRATA_BUILD_TESTS AND NOT STRATA_ISA_FLOOR)   # (an older-CPU build's ggml-cpu rounds differently, and its pool does not take these rows)
+    add_test(NAME iq4xs_avx512bw_parity COMMAND iq4xs_avx512bw_parity)
+    add_test(NAME iq4xs_avx512bw_off COMMAND ${CMAKE_COMMAND} -E env STRATA_NO_IQ4XS512=1 $<TARGET_FILE:iq4xs_avx512bw_parity> --off)
+    set_tests_properties(iq4xs_avx512bw_parity iq4xs_avx512bw_off PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # MODEL-UPDATE: the pool's expert rows per format on T threads against the RAM bandwidth (a benchmark, no test)
   add_executable(kq_cpu_bench src/kernels/cpu/kq_cpu_bench.cpp)

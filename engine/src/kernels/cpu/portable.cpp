@@ -10,6 +10,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
+#include "strata/kernels/cpu/iq4xs_avx512bw.hpp"
 #include "strata/kernels/cpu/kq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx1.hpp"
@@ -125,6 +126,12 @@ void q50_512_down_rows(const uint8_t*, size_t, int, const void* const*, int, flo
     unsupported("the AVX-512 Q5_0 down kernel");
 }
 bool iq512f_supported(int) noexcept { return false; }
+void iq4xs512bw_gu_rows(const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+    unsupported("the AVX-512 IQ4_XS gate/up kernel");
+}
+void iq4xs512bw_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    unsupported("the AVX-512 IQ4_XS kernel");
+}
 bool q2_rows_512_ok() { return false; }
 void iq512_reference_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-512 reference gate/up kernel");
