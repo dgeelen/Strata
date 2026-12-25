@@ -7152,6 +7152,10 @@ int main(int argc, char** argv) {
         // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
         // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
     }
+    if (std::string why; !strata::core::NativeDense::hc_own_read_ok(o.native_dense_gguf, why)) {
+        std::fprintf(stderr, "strata generate: %s\n", why.c_str());
+        return 2;
+    }
     if (o.logits_stride > 1 && (o.max_new != 1 || o.dump_logits.empty())) {
         std::fprintf(stderr, "strata generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
         return 2;

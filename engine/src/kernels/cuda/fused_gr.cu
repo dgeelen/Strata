@@ -15,6 +15,7 @@
 #include "strata/core/sm120_fill_stats.hpp"
 #include "strata/kernels/hc_read.hpp"   // STRATA_HC_FAST / STRATA_HC_WIDE: the read in one or two launches
 #endif
+#include "strata/kernels/fused_gr_iq4xs.hpp"
 #include "../../backends/cuda/dense.hpp"
 #include <stdexcept>
 #include "strata/kernels/dense_i8_tc.hpp"
@@ -14074,6 +14075,16 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 bool fused_gr_read_planned(cuda_provider::GrSchedule schedule,const FusedGrArgs* a,int n_tok,
                           float* xn_scratch,void* stream,unsigned long long* stamp_buf,int stamp_i0) {
     (void)schedule;
+#if !defined(STRATA_USE_HIP)
+    if (a != nullptr && n_tok >= 1 && a[0].q8_type == 23) {   // ahead of every read that takes q8_down / q8_up for Q8_0
+        bool images = true;
+        for (int t0 = 0; t0 < n_tok; t0 += kFusedGrMaxT)
+            images &= fused_gr_read_iq4xs(a + t0, n_tok - t0 < kFusedGrMaxT ? n_tok - t0 : kFusedGrMaxT,
+                                          xn_scratch + (size_t) t0 * (D + kFusedGrScratchPad), stream,
+                                          t0 == 0 ? stamp_buf : nullptr, stamp_i0);
+        return images;
+    }
+#endif
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
     // the same bits in fewer launches (hc_read.cu); off unless STRATA_HC_FAST / STRATA_HC_WIDE is set, and not under the stage profiler
     if (stamp_buf == nullptr && a != nullptr) {

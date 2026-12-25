@@ -100,6 +100,8 @@ struct WeightRef {
     /// S23 experiment (STRATA_HC_Q8=1): a hyper-connection projection's Q8_0 bytes as the GGUF stores them, owned by
     /// NativeDense, for the verify window's read (every other path keeps the pack's BF16 `data`)
     const void* hc_q8 = nullptr;
+    int hc_type = 8;   ///< the ggml type of `hc_q8`: Q8_0, or IQ4_XS (23) under STRATA_HC_IQ4XS=1
+    uint64_t hc_bytes = 0;   ///< the size of `hc_q8`'s payload
     /// Plan v0.3 P1: false when the loader SKIPPED this tensor's canonical bytes because another form serves it
     /// (native GGUF projections, the native head).  The metadata above stays valid; `data` is null.
     bool resident = true;

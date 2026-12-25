@@ -9,7 +9,10 @@
 #include <cstdlib>
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/geometry.hpp"
+#include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/fused_gr_iq4xs.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #ifdef STRATA_Q4_LITE
@@ -276,6 +279,33 @@ std::set<std::string> collect_dual_q8_hc_names(const std::vector<std::string>& s
         if (!partner.empty() && q8_all.count(partner)) dual.insert(name);
     }
     return dual;
+}
+// STRATA_HC_IQ4XS=1: a GGUF's IQ4_XS down / up projections of the layers are kept as they are, half the size of the Q8_0
+// copies STRATA_HC_Q8 makes of them.  The final mixer has no such read.
+bool hc_iq4xs_env() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_HC_IQ4XS"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+/// Why STRATA_HC_IQ4XS=1 cannot be followed here, or null
+const char* hc_iq4xs_refusal() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
+    return "is CUDA only";
+#else
+    const auto& g = kCompiledGeometry;
+    if (!strata::kernels::fused_gr_iq4xs_supported(g.n_embd, g.hc, g.hc_lr)) return "has no read for this model's shape";
+    if (!hc_q8_env()) return "needs STRATA_HC_Q8=1";
+    if (hc_q8_inject_env()) return "reads the BF16 inject rows, so it cannot go with STRATA_HC_Q8_INJECT=1";
+    if (strata::kernels::fused_gr_hc_soa128_enabled()) return "and STRATA_HC_SOA128 both lay out the projections; turn one off";
+    return nullptr;
+#endif
+}
+/// The format in which `load` keeps a GGUF hyper-connection projection, or 0 when it has to be quantized to Q8_0
+int hc_kept_type(int type, const std::string& name) {
+    if (type == 8) return 8;
+    return type == 23 && hc_iq4xs_env() && name.rfind("blk.", 0) == 0 && !name.ends_with("_inject.weight") ? 23 : 0;
+}
+uint64_t hc_copy_bytes(int type, int64_t ne0, int64_t ne1) {
+    return type == 23 ? (uint64_t) ne0 / 256 * 136 * (uint64_t) ne1 : (uint64_t) ne0 / 32 * 34 * (uint64_t) ne1;
 }
 // S25: the GGUF keeps the inject rows as F32 - quantized here to Q8_0 (ggml's reference rounding) so the Q8_0 read
 // covers every hc projection
@@ -594,12 +624,12 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
 #else
                     constexpr bool pair_ok = true;
 #endif
-                    if ((tensor.type == 8 || f32_inject) && pair_ok && (!hc_q8_stage_local() || in_stage(tensor.name)) &&
+                    if ((hc_kept_type(tensor.type, tensor.name) || f32_inject) && pair_ok && (!hc_q8_stage_local() || in_stage(tensor.name)) &&
                         hc_seen.insert(tensor.name).second) {
                         const auto found = table.table_.find(tensor.name);
                         if (found != table.table_.end() && found->second.ne0 % 32 == 0 &&
                             tensor.shape[0] == (uint64_t) found->second.ne0 && tensor.shape[1] == (uint64_t) found->second.ne1)
-                            total += price_matrix((uint64_t) found->second.ne0 / 32 * 34 * (uint64_t) found->second.ne1);
+                            total += price_matrix(hc_copy_bytes(hc_kept_type(tensor.type, tensor.name), found->second.ne0, found->second.ne1));
 #ifdef STRATA_Q4_LITE
                         else if (found == table.table_.end() && is_qwen4_direct_split_bf16(tensor.name) &&
                                  tensor.shape[0] % 32 == 0)
@@ -757,12 +787,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
     tp2_rank_ = g_tp2_rank;
     const int tp2_r = tp2_rank_;
 #endif
+    if (!hc_own_read_ok(shards, err)) return false;
     try {
         std::vector<Pending> pending;
         std::set<std::string> seen;
         int max_in = 0;
         uint64_t total = 0, hc_q8_bytes = 0, allocated = 0, hc_q8_skipped_bytes = 0, hc_q8_skipped = 0;
-        size_t hc_q8_count = 0;
+        size_t hc_q8_count = 0, hc_iq4xs_count = 0;
         std::vector<uint64_t> per_layer;
 #ifdef STRATA_Q4_LITE
         uint64_t separate = 0;            // the packed copies outside the arena
@@ -861,12 +892,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
 #if defined(STRATA_USE_HIP)
                         if (!f32_inj && hip_dual_guard_plan && dual_q8_hc_plan.count(tensor.name) == 0) continue;
 #endif
-                        if ((tensor.type == 8 || f32_inj) && (!hc_q8_stage_local() || in_range(tensor.name)) &&
+                        if ((hc_kept_type(tensor.type, tensor.name) || f32_inj) && (!hc_q8_stage_local() || in_range(tensor.name)) &&
                             p_hc_seen.insert(tensor.name).second) {
                             auto found = table.table_.find(tensor.name);
                             if (found != table.table_.end() && found->second.ne0 % 32 == 0 &&
                                 tensor.shape[0] == (uint64_t) found->second.ne0 && tensor.shape[1] == (uint64_t) found->second.ne1) {
-                                const uint64_t hb = (uint64_t) found->second.ne0 / 32 * 34 * (uint64_t) found->second.ne1;
+                                const uint64_t hb = hc_copy_bytes(hc_kept_type(tensor.type, tensor.name), found->second.ne0, found->second.ne1);
                                 if (!arena.plan_add(hb)) { err = "native dense arena overflow"; return false; }
                             }
 #ifdef STRATA_Q4_LITE
@@ -1309,7 +1340,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     // S25: the F32 inject rows hold BF16-exact values: the read takes the pack's BF16 rows unless
                     // STRATA_HC_Q8_INJECT=1 asks for a Q8_0 copy
                     const bool f32_inject = hc_q8_inject_env() && tensor.type == 0 && tensor.name.ends_with("_inject.weight");
-                    if ((tensor.type != 8 && !f32_inject) || !hc_q8_name(tensor.name) || !is_2d_shape(tensor.shape)) continue;
+                    const int kept = hc_kept_type(tensor.type, tensor.name);
+                    if ((kept == 0 && !f32_inject) || !hc_q8_name(tensor.name) || !is_2d_shape(tensor.shape)) continue;
 #if defined(STRATA_USE_HIP)
                     // X1 (#8345): only activate Q8_0 HC when BOTH down & up of the pair are Q8_0 in the GGUF.
                     if (!f32_inject && hip_dual_guard && dual_q8_hc.count(tensor.name) == 0) continue;
@@ -1318,7 +1350,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     // loop above and the bf16 pack path below already filter this way; PR #3559, havok2-htwo).
                     // STRATA_HC_Q8_ALL_STAGES=1 copies them as before.
                     if (hc_q8_stage_local() && (outside(tensor.name) || !in_range(tensor.name))) {
-                        hc_q8_skipped_bytes += (uint64_t) tensor.shape[0] / 32 * 34 * (uint64_t) tensor.shape[1];
+                        hc_q8_skipped_bytes += hc_copy_bytes(kept, (int64_t) tensor.shape[0], (int64_t) tensor.shape[1]);
                         ++hc_q8_skipped;
                         continue;
                     }
@@ -1328,7 +1360,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     if (tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1 || ref.ne0 % 32 != 0) {
                         err = "native dense (STRATA_HC_Q8): incompatible matrix " + tensor.name; return false;
                     }
-                    const uint64_t bytes = (uint64_t) ref.ne0 / 32 * 34 * (uint64_t) ref.ne1;
+                    const uint64_t bytes = hc_copy_bytes(kept, ref.ne0, ref.ne1);
                     void* p = nullptr;
                     std::vector<uint8_t> q8;
                     if (f32_inject) q8 = q8_0_of((const float*) gguf.tensor_data(tensor), (uint64_t) ref.ne0 * (uint64_t) ref.ne1);
@@ -1339,11 +1371,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         err = "native dense (STRATA_HC_Q8) upload " + tensor.name; return false;
                     }
                     ref.hc_q8 = p;
+                    ref.hc_type = kept == 23 ? 23 : 8;
+                    ref.hc_bytes = bytes;
                     if (hc_own) weights_.push_back(hc_own.release());
                     hc_q8_bytes += bytes;
                     ++hc_q8_count;
+                    hc_iq4xs_count += kept == 23;
                     allocated += arena_on ? dense_arena_align_up(bytes) : alloc_bytes(bytes);
-                    strata::core::manifest::instance().tensors("dense_hc_q8_copy", f32_inject ? "F32->Q8_0" : "Q8_0", 1, bytes);
+                    strata::core::manifest::instance().tensors("dense_hc_q8_copy", f32_inject ? "F32->Q8_0" : kept == 23 ? "IQ4_XS" : "Q8_0", 1, bytes);
                 }
             }
         }
@@ -1388,6 +1423,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::kernels::fused_gr_quantize_q8_0((const uint16_t*) ref.data, (uint8_t*) p, (int64_t) nb, nullptr);
                 }
                 ref.hc_q8 = p;
+                ref.hc_bytes = bytes;
                 hc_q8_bytes += bytes;
                 ++hc_q8_count;
                 allocated += arena_on ? dense_arena_align_up(bytes) : alloc_bytes(bytes);
@@ -1397,6 +1433,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 err = "native dense (STRATA_HC_Q8): quantizing the projections failed"; return false;
             }
         }
+        if (hc_iq4xs_env())   // the read takes both of a pair in one format
+            for (const auto& [name, ref] : table.table_) {
+                if (ref.hc_q8 == nullptr || name.rfind("blk.", 0) != 0 || !name.ends_with("_down.weight") || !in_range(name)) continue;
+                const auto up = table.table_.find(name.substr(0, name.size() - 11) + "up.weight");
+                if (up == table.table_.end() || up->second.hc_type != ref.hc_type) {
+                    err = "native dense (STRATA_HC_IQ4XS): " + name + " and its up projection are not in the same format"; return false;
+                }
+            }
         if (hc_q8_env() && strata::kernels::fused_gr_hc_soa128_enabled()) {
             size_t soa_repacked = 0;
             for (auto& [name, ref] : table.table_) {
@@ -1584,7 +1628,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
 #endif
         if (hc_q8_skipped != 0 && strata::core::manifest::enabled())   // STRATA_MANIFEST: what the stage filter did not copy
             strata::core::manifest::instance().tensors("dense_hc_q8_out_of_stage_not_copied", "Q8_0", hc_q8_skipped, hc_q8_skipped_bytes);
-        if (hc_q8_env())
+        if (hc_iq4xs_env())
+            std::fprintf(stderr, "strata: STRATA_HC_IQ4XS=1: %zu of %zu hyper-connection projections kept in IQ4_XS%s, the others in Q8_0; "
+                                 "%.2f GiB for the verify read\n", hc_iq4xs_count, hc_q8_count,
+                         hc_iq4xs_count ? "" : " (this GGUF holds none in it)", (double) hc_q8_bytes / 1073741824.0);
+        else if (hc_q8_env())
             std::fprintf(stderr, "strata: STRATA_HC_Q8=1: %.2f GiB of Q8_0 hyper-connection projections for the verify read\n",
                          (double) hc_q8_bytes / 1073741824.0);
         return true;
@@ -1718,6 +1766,14 @@ bool NativeDense::apply_hc_q8_default(const std::vector<std::string>& shards) {
 
 bool NativeDense::hc_q8_requested() { return hc_q8_env(); }
 
+bool NativeDense::hc_own_read_ok(const std::vector<std::string>& shards, std::string& err) {
+    if (!hc_iq4xs_env()) return true;
+    const char* why = shards.empty() ? "needs --native-dense-gguf" : hc_iq4xs_refusal();
+    if (why == nullptr) return true;
+    err = std::string("native dense: STRATA_HC_IQ4XS=1 ") + why;
+    return false;
+}
+
 bool NativeDense::add_hc_skip(const std::string& pack_dir, std::set<std::string>& skip,
                               const std::vector<std::string>* shards) {
     std::FILE* f = std::fopen((pack_dir + "/index.txt").c_str(), "rb");
@@ -1757,6 +1813,10 @@ const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int 
     if (buf == nullptr) return nullptr;
     // the prompt path: the scratch may still be read by a GEMM another stream enqueued (batch serving: several slots' prompts)
     if (cls == 0 && g_hc_ev_set[dev][slot]) cudaStreamWaitEvent((cudaStream_t) stream, g_hc_ev[dev][slot], 0);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    if (w.hc_type == 23) strata::kernels::dequant_bf16(23, w.hc_q8, 0, w.ne1, w.ne0, (uint16_t*) buf, stream);
+    else
+#endif
     strata::kernels::fused_gr_dequant_q8_0((const uint8_t*) w.hc_q8, (uint16_t*) buf, w.elements / 32, stream);
     return (const uint16_t*) buf;
 }
