@@ -61,6 +61,9 @@ public:
     /// user set, also 0, is kept).  Returns whether it set it.  Must run before the first read of the switch (`hc_q8_requested`).
     static bool apply_hc_q8_default(const std::vector<std::string>& shards);
     static bool hc_q8_requested();
+    /// Whether STRATA_HC_IQ4XS=1, where set, can be followed with these shards; the reason in `err` if not.  `load` asks this
+    /// as well, but a run without a native dense GGUF never gets there.
+    static bool hc_own_read_ok(const std::vector<std::string>& shards, std::string& err);
     static bool add_hc_skip(const std::string& pack_dir, std::set<std::string>& skip,
                             const std::vector<std::string>* shards = nullptr);
     /// A projection's bf16 values for a path that has no Q8 kernel (the prompt path's GEMMs, the single-token read): the

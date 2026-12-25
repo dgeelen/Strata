@@ -43,6 +43,7 @@ struct FusedGrArgs {
     const uint8_t* q8_down = nullptr;  ///< Q8_0 [hc_lr][hc*n_embd]
     const uint8_t* q8_up = nullptr;    ///< Q8_0 [hc*n_embd][hc_lr]
     const uint8_t* q8_inject = nullptr;///< Q8_0 [hc][hc*n_embd]
+    int q8_type = 8;                   ///< the ggml type of q8_down / q8_up: Q8_0, or IQ4_XS (23, CUDA, fused_gr_read_multi)
     /// S26 STRATA_QFUSE=1 (fused_gr_read_multi, the default and Q8_0 reads): also write `mixed`'s q8_1 image here (the
     /// bytes native_quantize_q8_1 would write); q8_cnt = n_embd / 32 zeroed counters owned by the caller (token 0's)
     uint8_t* q8_mixed = nullptr;
@@ -70,9 +71,11 @@ void fused_gr_hc_soa128_unregister(const void* q8_dev);
 
 /// Plan v0.3 P6: the same read for up to 8 tokens that share the weights (a verify window): the weights are read
 /// once for all of them.  `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject, mixed; the four
-/// weight pointers and eps must be the same for every t); `xn_scratch` is n_tok * hc * n_embd floats.  Every
-/// token's outputs are bitwise `fused_gr_read(a[t])`.
+/// weight pointers and eps must be the same for every t); `xn_scratch` is n_tok * hc * n_embd floats (IQ4_XS: + kFusedGrScratchPad a
+/// token).  Every token's outputs are bitwise `fused_gr_read(a[t])` (IQ4_XS has no single-token twin).
 constexpr int kFusedGrMaxT = 8;
+/// Floats a token of `xn_scratch` beyond hc * n_embd that an IQ4_XS read (q8_type 23) needs.
+constexpr int kFusedGrScratchPad = 256;
 /// A window of more than kFusedGrMaxT tokens is read in slices of at most kFusedGrMaxT (every token's outputs are
 /// strictly its own, so the slices are bitwise the one read); `a` and `xn_scratch` hold up to kFusedGrWideT tokens.
 constexpr int kFusedGrWideT = kWindowMaxT;

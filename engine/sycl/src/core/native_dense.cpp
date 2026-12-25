@@ -281,6 +281,13 @@ const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int 
 
 void NativeDense::hc_bf16_release(void*, int, int) {}
 
+bool NativeDense::hc_own_read_ok(const std::vector<std::string>&, std::string& err) {
+    if (const char* v = std::getenv("STRATA_HC_IQ4XS"); v != nullptr && v[0] == '1') {
+        err = "native dense: STRATA_HC_IQ4XS=1 is CUDA only"; return false;
+    }
+    return true;
+}
+
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
                                std::set<std::string>& out, std::string& err) {
     try {
@@ -342,6 +349,7 @@ bool NativeDense::load(const std::vector<std::string> &shards,
         return l < layer_lo || l >= layer_hi;
     };
     if (scratch_ || !weights_.empty()) { err = "native dense: already loaded"; return false; }
+    if (!hc_own_read_ok(shards, err)) return false;
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
     try {
         std::vector<Pending> pending;
