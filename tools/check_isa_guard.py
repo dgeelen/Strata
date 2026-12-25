@@ -38,14 +38,14 @@ WIDE_PUBLIC = {
     "q2_0_gguf_rows_multi_avx2_v", "q2_0_gguf_rows_multi_avx2_legacy", "q2_0_gguf_rows_multi_avx2_bitplane",
     "act_quant_q8_1_avx2", "q8k_quant_avx2", "kq256_gu_rows", "kq256_rows", "bf16_rows_dot_multi",
     "kq512_gu_rows", "kq512_rows",   # UD-Q4_K_XL's AVX-512 VNNI rows (native_expert.cpp: behind cpu_avx512_ok() and kq512_ok)
-    "tq_rows_avx512", "q50_512_down_rows", "iq512_fused_gu_rows", "iq512_reference_gu_rows", "iq512x_rows",                        # trellis rows (tq_cpu.cpp: behind cpu_avx512_ok())
+    "tq_rows_avx512", "q50_512_down_rows", "iq512_fused_gu_rows", "iq512_reference_gu_rows", "iq512x_rows", "iq4xs512bw_gu_rows", "iq4xs512bw_rows",                        # trellis rows (tq_cpu.cpp: behind cpu_avx512_ok())
     "i8_cpu_avx512_quantize", "i8_cpu_avx512_expert", "i8_cpu_avx512_expert_wide",   # STRATA_RDNA23's int8 CPU expert (prefill.cpp: behind i8_cpu_avx512_supported, native_expert.cpp)
     "r23_avx512_transpose_vec", "r23_avx512_dot_rows", "r23_avx512_fwht128_transpose",   # q4lite's STRATA_RDNA23 CPU pool (q4_moe_cpu_rdna23.cpp: behind rdna23_avx512_supported)
     "vnni_kernels",   # Hy4-Flash GGUF AVX-512 VNNI row kernels (own_rows_vnni.cpp: behind own_rows.cpp cpuid probe)
     "store_block", "store_block_hi", "rows_gemm", "rows_gemm_gguf",   # Hy4-Flash AVX-512 k512 kernels (hy4_cpu_k512.cpp: behind hy4_cpu_experts.cpp cpuid probe)
 }
 WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq_avx2.cpp", "kq_avx512.cpp", "nvfp4_avx512.cpp", "tq_avx512.cpp",
-                "q4_moe_cpu_rdna23_avx512.cpp",
+                "q4_moe_cpu_rdna23_avx512.cpp", "iq4xs_avx512bw.cpp",
                 "own_rows_vnni.cpp", "hy4_cpu_k512.cpp", "hy4_cpu_experts.cpp")
 # Also compiled above the baseline (AVX2/FMA for nvfp4_avx2, AVX for the older CPUs' rows) and reached only behind a CPU
 # check.  STATIC INITIALISERS in any of these run on EVERY CPU at program start (#2324: nvfp4_avx2.cpp / nvfp4_avx512.cpp

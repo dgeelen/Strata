@@ -6,6 +6,7 @@
 #include "strata/quant/dot_x4_policy.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
+#include "strata/kernels/cpu/iq4xs_avx512bw.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
@@ -288,6 +289,10 @@ bool iq256_supported(int type) noexcept {
 
 bool kq256_supported(int type) noexcept { return type == 12 || type == 14 || type == 7 || type == 8; }
 bool kq512_supported(int type) noexcept { return type == 12 || type == 13 || type == 14 || type == 7 || type == 8; }
+bool iq4xs512bw_ok() {
+    static const bool ok = cpu_avx512bw_ok() && cpu_isa_cap() >= 3 && !cpu_features().avx512_vnni && std::getenv("STRATA_NO_IQ4XS512") == nullptr;
+    return ok;
+}
 // STRATA_RDNA23's int8 CPU expert (kq_avx512.cpp i8_cpu_avx512_*): those kernels are compiled for AVX-512 F/BW/VL/DQ/VNNI/VBMI, so the CPU must
 // have all of them (cpu_avx512_ok(); VNNI alone, as on a Cascade Lake with STRATA_VNNI_TIER=1, is not enough), and the answer comes from here,
 // not from the wide-ISA file (#795)
@@ -740,6 +745,12 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         iq512_reference_gu_rows(23, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
+    // AVX-512 without VNNI (Skylake-X): the same rows, ggml's bits at any number of tokens, on kernels of their own (iq4xs_avx512bw.hpp)
+    static const bool iq4xs512bw = iq4xs512bw_ok() && flavour_avx2();
+    if (iq4xs512bw && f.gu_type == 23 && nt >= iq4xs512_min && f.tail_off == 0) {
+        iq4xs512bw_gu_rows(blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+        return;
+    }
     // 0.2.12, OPT-IN (N): STRATA_IQ512_FUSED_MAX=M (default 0 = off) sums the gate and up rows of an IQ3_XXS / IQ3_S / IQ2_S expert (types
     // STRATA_IQ512_FUSED_TYPES, default 18,21,22) for 2..M tokens in ggml-cpu's order, in one pass over the activations (iq512_fused_gu_rows, checked
     // once against this ggml).  Each token's rows are then what ggml's one-token dot gives it, whatever the group, instead of the 16-lane sums of the
@@ -1022,6 +1033,12 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         }
     }
 #endif
+    // IQ4_XS down rows on AVX-512 without VNNI, ggml's bits at any number of tokens, as for gate/up (iq4xs_avx512bw.hpp)
+    static const bool iq4xs512bw = iq4xs512bw_ok() && flavour_avx2();
+    if (iq4xs512bw && f.d_type == 23 && f.tail_off == 0) {
+        iq4xs512bw_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
     // the older-CPU tier: IQ4_NL and Q2_0 down rows in 128-bit (ggml-cpu's dots for both are scalar here)
     static const bool avx1 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_IQ128") == nullptr;
     if (avx1 && iq128_down_supported(f.d_type)) {
