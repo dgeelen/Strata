@@ -1,8 +1,10 @@
 // tests/core/native_dense_hc_iq4xs_test.cpp - NativeDense with STRATA_HC_IQ4XS=1, on a synthetic GGUF and pack: which
 // hyper-connection projections stay in IQ4_XS, that their price is what `load` allocates, that `hc_bf16_view` decodes them,
-// and which settings are refused.  The switches are read once a process, so every case is a run of its own:
+// and which settings are refused; and STRATA_HC_Q8_AHEAD=1, which loads the same as
+// without it but refuses the same settings.
+// The switches are read once a process, so every case is a run of its own:
 //
-//     native_dense_hc_iq4xs_test kept | off | no-q8 | inject
+//     native_dense_hc_iq4xs_test kept | off | no-q8 | inject | ahead | ahead-no-q8
 //
 // Exits 77 without a CUDA device, or in a build whose model shape has no such read.
 #include "gguf_fixture.hpp"
@@ -137,8 +139,10 @@ int main(int argc, char** argv) {
         std::printf("native_dense_hc_iq4xs_test: no CUDA device or no such read in this build, skipped\n");
         return 77;
     }
-    set_flag("STRATA_HC_IQ4XS", mode == "off" ? "0" : "1");
-    set_flag("STRATA_HC_Q8", mode == "no-q8" ? "0" : "1");
+    const bool ahead = mode.rfind("ahead", 0) == 0;
+    set_flag("STRATA_HC_IQ4XS", mode == "off" || ahead ? "0" : "1");
+    set_flag("STRATA_HC_Q8_AHEAD", ahead ? "1" : "0");
+    set_flag("STRATA_HC_Q8", mode.ends_with("no-q8") ? "0" : "1");
     set_flag("STRATA_HC_Q8_INJECT", mode == "inject" ? "1" : "0");
     set_flag("STRATA_HC_SOA128", "0");
     set_flag("STRATA_Q8_PACKED", "0");
@@ -146,7 +150,7 @@ int main(int argc, char** argv) {
     TempDir tmp;
     std::string why;
     const bool asked = mode != "off", ok = NativeDense::hc_own_read_ok({}, why);
-    check(ok != asked && (!asked || why.find("STRATA_HC_IQ4XS=1 needs --native-dense-gguf") != std::string::npos),
+    check(ok != asked && (!asked || why.find(ahead ? "STRATA_HC_Q8_AHEAD=1 needs --native-dense-gguf" : "STRATA_HC_IQ4XS=1 needs --native-dense-gguf") != std::string::npos),
           "without a dense GGUF, which nothing else would notice: " + (ok ? std::string("ok") : why));
     if (mode == "kept") {
         const Loaded a = run(tmp.path, IQ4_XS, IQ4_XS, Q8_0);
@@ -172,13 +176,13 @@ int main(int argc, char** argv) {
             check(a.ok && a.down == (int) IQ4_XS && a.inject == (int) Q8_0, "inject rows in Q8_0 beside IQ4_XS projections, from type " + std::to_string(type) + " " + a.err);
             check(a.priced == a.allocated && a.allocated == 3 * Q8 + 2 * IQ4, "priced == allocated (" + std::to_string(a.priced) + ", " + std::to_string(a.allocated) + ")");
         }
-    } else if (mode == "off") {
+    } else if (mode == "off" || mode == "ahead") {
         const Loaded a = run(tmp.path, IQ4_XS, IQ4_XS, Q8_0);
-        check(a.ok && a.down == (int) Q8_0 && a.up == (int) Q8_0, "without the switch the projections become Q8_0 copies " + a.err);
+        check(a.ok && a.down == (int) Q8_0 && a.up == (int) Q8_0, "without STRATA_HC_IQ4XS the projections become Q8_0 copies " + a.err);
         check(a.priced == a.allocated && a.allocated == 4 * Q8, "priced == allocated, all in Q8_0");
     } else {
         const Loaded a = run(tmp.path, IQ4_XS, IQ4_XS, Q8_0);
-        check(!a.ok && a.err.find("STRATA_HC_IQ4XS") != std::string::npos && a.err.find("STRATA_HC_Q8=1") != std::string::npos,
+        check(!a.ok && a.err.find(ahead ? "STRATA_HC_Q8_AHEAD" : "STRATA_HC_IQ4XS") != std::string::npos && a.err.find("STRATA_HC_Q8=1") != std::string::npos,
               "refused, naming both switches: " + a.err);
     }
     std::printf("native_dense_hc_iq4xs_test %s: %d failed\n", mode.c_str(), g_fail);
