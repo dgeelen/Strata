@@ -44,6 +44,7 @@ struct Args { FusedGrArgs a[kFusedGrMaxT]; };
 struct Q81 { half2 ds; int8_t qs[32]; };
 static_assert(sizeof(Q81) == 36);
 
+__host__ __device__ __forceinline__ bool has_inject(const FusedGrArgs& a) { return a.w_inject != nullptr || a.q8_inject != nullptr; }
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
 // A lane's part of one IQ4_XS block: 8 codes, and the block's scales.
@@ -64,6 +65,7 @@ __device__ __forceinline__ uint32_t values4(uint32_t c) {
     const uint32_t up = __byte_perm(0x0000ff00u, 0u, (c >> 3) & 0x1111u);
     return (lo & ~up) | (hi & up);
 }
+__device__ __forceinline__ uint2 part_values(uint32_t code) { return make_uint2(values4(code & 0xffffu), values4(code >> 16)); }
 // Byte i of `v` (0 .. 255) minus 128 as a float, exactly: the byte becomes the mantissa's low end of 2^23.
 template <int I> __device__ __forceinline__ float value(uint32_t v) {
     return __uint_as_float(__byte_perm(v, 0x4b000000u, 0x7440u | I)) - 8388736.0f;
@@ -75,9 +77,34 @@ __device__ __forceinline__ Act load_act(const float* block, int lane) {
     const float4 lo = *reinterpret_cast<const float4*>(xs), hi = *reinterpret_cast<const float4*>(xs + 16);
     return {make_float4(lo.x, hi.x, lo.y, hi.y), make_float4(lo.z, hi.z, lo.w, hi.w)};
 }
+// 256 values in Q8_0, for the injection's rows: 34 bytes a 32 values, an FP16 scale and then the codes.  A lane's 8 codes start 2, 4, 6 or 0 bytes into an 8-byte
+// word, by its 32 values' place in the block, so it loads that word and, unless they start it, the next: that one could
+// lie behind the end of the matrix.
+struct Q8_0 {
+static constexpr int BLOCK = 272;
+struct Part { uint2 a, b; uint16_t d; };
+__device__ static __forceinline__ Part load(const uint8_t* block, int lane) {
+    const int head = (lane >> 2) * 34, codes = head + 2 + (lane & 3) * 8;
+    const uint2* w = reinterpret_cast<const uint2*>(block) + (codes >> 3);
+    return {__ldg(w), __ldg(w + ((codes & 7) != 0)), __ldg(reinterpret_cast<const uint16_t*>(block + head))};
+}
+__device__ static __forceinline__ float scale(const Part& p, int) { return __half2float(*reinterpret_cast<const __half*>(&p.d)); }
+__device__ static __forceinline__ uint2 values(const Part& p, int lane) {
+    const int at = ((lane >> 2) * 2 + 2) & 7;   // 0, 2, 4 or 6
+    const bool odd = at & 4;
+    const uint32_t x = odd ? p.a.y : p.a.x, y = odd ? p.b.x : p.a.y, z = odd ? p.b.y : p.b.x;
+    const int bits = (at & 2) * 8;
+    return make_uint2(__funnelshift_r(x, y, bits) ^ 0x80808080u, __funnelshift_r(y, z, bits) ^ 0x80808080u);
+}
+__device__ static __forceinline__ Act act(const float* block, int lane) {
+    const float4* xs = reinterpret_cast<const float4*>(block) + 2 * lane;
+    return {xs[0], xs[1]};
+}
+};
+// `values`: a lane's 8 weights as bytes, 128 above their values
 template <int T, int P>
-__device__ __forceinline__ void dot8(uint32_t code, float scale, const Act* act, float (&acc)[P]) {
-    const uint32_t a = values4(code & 0xffffu), b = values4(code >> 16);
+__device__ __forceinline__ void dot8(uint2 values, float scale, const Act* act, float (&acc)[P]) {
+    const uint32_t a = values.x, b = values.y;
     const float w0 = value<0>(a), w1 = value<1>(a), w2 = value<2>(a), w3 = value<3>(a);
     const float w4 = value<0>(b), w5 = value<1>(b), w6 = value<2>(b), w7 = value<3>(b);
 #pragma unroll
@@ -102,7 +129,9 @@ __global__ void __launch_bounds__(THREADS, T <= 4 ? 4 : 2) down_kernel(const Arg
     const int row0 = (g * WARPS + warp) * DOWN_RPW;
     const uint8_t* w = m.a[0].q8_down + ((size_t) row0 * NKC + kc) * BPC * BLOCK;
     Part next[DOWN_AHEAD][BPC];
-    uint4 wi[BPC];
+    uint4 wi[BPC];             // the injection's row: BF16,
+    Q8_0::Part qi[BPC];        // or Q8_0 where the caller has it
+    const bool q8_inject = m.a[0].q8_inject != nullptr;
     auto request = [&](int r) {
 #pragma unroll
         for (int i = 0; i < DOWN_AHEAD; ++i)
@@ -111,6 +140,9 @@ __global__ void __launch_bounds__(THREADS, T <= 4 ? 4 : 2) down_kernel(const Arg
     };
     if (!inject) {
         request(0);
+    } else if (warp < HC && q8_inject) {
+#pragma unroll
+        for (int b = 0; b < BPC; ++b) qi[b] = Q8_0::load(m.a[0].q8_inject + (((size_t) warp * NKC + kc) * BPC + b) * Q8_0::BLOCK, lane);
     } else if (warp < HC && m.a[0].w_inject != nullptr) {
 #pragma unroll
         for (int b = 0; b < BPC; ++b)
@@ -147,12 +179,19 @@ __global__ void __launch_bounds__(THREADS, T <= 4 ? 4 : 2) down_kernel(const Arg
         ssg[t * NKC + kc] = s;
     }
     if (inject) {
-        if (warp >= HC || m.a[0].w_inject == nullptr) return;
+        if (warp >= HC || !has_inject(m.a[0])) return;
         float acc[P];
 #pragma unroll
         for (int k = 0; k < P; ++k) acc[k] = 0.0f;
 #pragma unroll
         for (int b = 0; b < BPC; ++b) {
+            if (q8_inject) {
+                Act act[T];
+#pragma unroll
+                for (int k = 0; k < T; ++k) act[k] = Q8_0::act(&xs[k][b * QK], lane);
+                dot8<T>(Q8_0::values(qi[b], lane), Q8_0::scale(qi[b], lane), act, acc);
+                continue;
+            }
 #pragma unroll
             for (int k = 0; k < T; ++k) {
                 const float4 x = *reinterpret_cast<const float4*>(&xs[k][b * QK + 8 * lane]);
@@ -187,7 +226,7 @@ __global__ void __launch_bounds__(THREADS, T <= 4 ? 4 : 2) down_kernel(const Arg
 #pragma unroll
             for (int k = 0; k < P; ++k) acc[k] = 0.0f;
 #pragma unroll
-            for (int b = 0; b < BPC; ++b) dot8<T>(now[i][b].code, part_scale(now[i][b].head, lane), act[b], acc);
+            for (int b = 0; b < BPC; ++b) dot8<T>(part_values(now[i][b].code), part_scale(now[i][b].head, lane), act[b], acc);
             const float v = tsum<P>(acc, lane);
             if (owner) part[((size_t) tk * NKC + kc) * PR + row0 + r + i] = v;
         }
@@ -201,7 +240,7 @@ __global__ void __launch_bounds__(MID_THREADS) mid_kernel(const Args m, const fl
     __shared__ float rs[HC];
     const int r = threadIdx.x, k = blockIdx.x;
     const FusedGrArgs& a = m.a[k];
-    const bool mine = r < LR || (r < PR && a.w_inject != nullptr);
+    const bool mine = r < LR || (r < PR && has_inject(a));
     float p[NKC];
 #pragma unroll
     for (int j = 0; j < NKC; ++j) p[j] = mine ? part[((size_t) k * NKC + j) * PR + r] : 0.0f;
@@ -272,7 +311,7 @@ __global__ void __launch_bounds__(THREADS, T <= 4 ? 3 : 2) up_kernel(const Args 
             float acc[P];
 #pragma unroll
             for (int k = 0; k < P; ++k) acc[k] = 0.0f;
-            dot8<T>(now[r].w.code, part_scale(now[r].w.head, lane), act, acc);
+            dot8<T>(part_values(now[r].w.code), part_scale(now[r].w.head, lane), act, acc);
             const float v = tsum<P>(acc, lane);
             if (owner) {
                 float R = now[r].R;
@@ -307,7 +346,7 @@ void launch(const Args& m, int n_tok, float* part, float* ssg, cudaStream_t st, 
         return;
     }
     if (stamp) gpu_stamp(stamp, i0, (void*) st);
-    down_kernel<T><<<dim3(DOWN_GROUPS + (m.a[0].w_inject != nullptr ? 1 : 0), NKC), THREADS, 0, st>>>(m, part, ssg);
+    down_kernel<T><<<dim3(DOWN_GROUPS + (has_inject(m.a[0]) ? 1 : 0), NKC), THREADS, 0, st>>>(m, part, ssg);
     if (stamp) gpu_stamp(stamp, i0 + 1, (void*) st);
     mid_kernel<<<T, MID_THREADS, 0, st>>>(m, part, ssg);
     up_kernel<T><<<UP_BLOCKS, THREADS, 0, st>>>(m);
@@ -324,11 +363,12 @@ bool fused_gr_read_iq4xs(const FusedGrArgs* a, int n_tok, float* scratch, void* 
     Args m;
     for (int t = 0; ok && t < n_tok; ++t) {
         const FusedGrArgs& x = m.a[t] = a[t];
-        ok = x.R && x.w_norm && x.q8_down && x.q8_up && x.lo && x.rs && x.mixed && !x.q8_inject && (!x.w_inject || x.inject_out) &&
+        ok = x.R && x.w_norm && x.q8_down && x.q8_up && x.lo && x.rs && x.mixed && (!has_inject(x) || x.inject_out) &&
              (!x.apply || (x.bo_prev && x.inj_prev && x.R_out)) && x.q8_down == a[0].q8_down && x.q8_up == a[0].q8_up &&
-             x.w_inject == a[0].w_inject && x.w_norm == a[0].w_norm;
+             x.w_inject == a[0].w_inject && x.q8_inject == a[0].q8_inject && x.w_norm == a[0].w_norm;
         q8 = q8 && x.q8_mixed != nullptr;
     }
+    ok = ok && reinterpret_cast<uintptr_t>(a[0].q8_inject) % 8 == 0;
     if (!ok) { std::fprintf(stderr, "fused_gr_read_iq4xs: invalid arguments\n"); std::exit(1); }
     if (!q8) for (int t = 0; t < n_tok; ++t) m.a[t].q8_mixed = nullptr;
     if constexpr (SHAPE_OK)

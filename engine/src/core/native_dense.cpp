@@ -185,7 +185,6 @@ const char* hc_iq4xs_refusal() {
     const auto& g = kCompiledGeometry;
     if (!strata::kernels::fused_gr_iq4xs_supported(g.n_embd, g.hc, g.hc_lr)) return "has no read for this model's shape";
     if (!hc_q8_env()) return "needs STRATA_HC_Q8=1";
-    if (hc_q8_inject_env()) return "reads the BF16 inject rows, so it cannot go with STRATA_HC_Q8_INJECT=1";
     if (strata::kernels::fused_gr_hc_soa128_enabled()) return "and STRATA_HC_SOA128 both lay out the projections; turn one off";
     return nullptr;
 #endif

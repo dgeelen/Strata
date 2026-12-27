@@ -30,9 +30,9 @@ using strata::core::WeightTable;
 
 namespace {
 constexpr uint64_t NE0 = 256, NE1 = 4, Q8 = NE0 / 32 * 34 * NE1, IQ4 = NE0 / 256 * 136 * NE1;
-constexpr uint32_t Q8_0 = 8, IQ4_XS = 23;
+constexpr uint32_t F32 = 0, Q8_0 = 8, IQ4_XS = 23;
 const char *const QKV = "blk.0.attn_qkv.weight", *const DOWN = "blk.0.hc_attn_down.weight", *const UP = "blk.0.hc_attn_up.weight",
-           *const MIXER = "output_hc_down.weight";
+           *const MIXER = "output_hc_down.weight", *const INJECT = "blk.0.hc_attn_inject.weight";
 
 int g_fail = 0;
 void check(bool ok, const std::string& what) {
@@ -58,34 +58,34 @@ struct Loaded {
     bool ok = false;
     std::string err;
     uint64_t priced = 0, allocated = 0;
-    int down = 0, up = 0, mixer = 0;      // the ggml types the projections ended up in
+    int down = 0, up = 0, mixer = 0, inject = 0;   // the ggml types the matrices ended up in; the injection's: 0 without a copy
     uint64_t down_bytes = 0;
     std::vector<uint16_t> view;           // hc_bf16_view of the down projection
 };
 
 // One card's order in generate.cpp: the skip sets, the price, the load.  The pack's own BF16 rows are zeros, so a value from
 // them cannot pass for one of the GGUF's.
-Loaded run(const fs::path& dir, uint32_t down, uint32_t up, uint32_t mixer) {
+Loaded run(const fs::path& dir, uint32_t down, uint32_t up, uint32_t mixer, uint32_t inject = F32) {
     Loaded r;
     const fs::path pack = dir / "pack";
     fs::create_directories(pack);
     const uint64_t row = NE0 * NE1 * 2;
-    std::string idx = "# align 256 pool " + std::to_string(3 * row) + " tensors 4\n" + QKV + " 0 0 0 0 0 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
+    std::string idx = "# align 256 pool " + std::to_string(4 * row) + " tensors 5\n" + QKV + " 0 0 0 0 0 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
     uint64_t at = 0;
-    for (const char* n : {DOWN, UP, MIXER}) {
+    for (const char* n : {DOWN, UP, MIXER, INJECT}) {
         const std::string place = std::to_string(at) + " " + std::to_string(row);
         idx += std::string(n) + " 0 4 " + place + " " + place + " 256 4 0 0 0 0 0 0 0 0 0 0\n";
         at += row;
     }
     std::ofstream(pack / "index.txt", std::ios::binary) << idx;
-    std::ofstream(pack / "dense.bin", std::ios::binary) << std::string((size_t) (3 * row), '\0');
+    std::ofstream(pack / "dense.bin", std::ios::binary) << std::string((size_t) (4 * row), '\0');
     constexpr auto& g = strata::core::kCompiledGeometry;
     const std::string shard = (dir / "dense.gguf").string();
     fixture::write(shard, {fixture::str("general.architecture", "qwen4exp"), fixture::u32("qwen4exp.block_count", g.n_layers),
                            fixture::u32("qwen4exp.embedding_length", g.n_embd), fixture::u32("qwen4exp.expert_count", g.n_expert),
                            fixture::u32("qwen4exp.expert_used_count", g.n_expert_used), fixture::u32("qwen4exp.attention.head_count", g.n_head),
                            fixture::u32("qwen4exp.attention.head_count_kv", g.n_head_kv)},
-                   {{QKV, {NE0, NE1}, Q8_0, 1}, {DOWN, {NE0, NE1}, down, 2}, {UP, {NE0, NE1}, up, 3}, {MIXER, {NE0, NE1}, mixer, 4}});
+                   {{QKV, {NE0, NE1}, Q8_0, 1}, {DOWN, {NE0, NE1}, down, 2}, {UP, {NE0, NE1}, up, 3}, {MIXER, {NE0, NE1}, mixer, 4}, {INJECT, {NE0, NE1}, inject, 5}});
     const std::vector<std::string> shards{shard};
     std::set<std::string> skip;
     uint64_t pool = 0;
@@ -99,8 +99,8 @@ Loaded run(const fs::path& dir, uint32_t down, uint32_t up, uint32_t mixer) {
         NativeDense::weight_bytes_for(shards, wt, true, 0, 1, r.priced, r.err) && dense.load(shards, wt, r.err, true)) {
         r.ok = true;
         r.allocated = dense.allocated_bytes();
-        const auto &d = *wt.find(DOWN), &u = *wt.find(UP), &m = *wt.find(MIXER);
-        r.down = d.hc_type; r.up = u.hc_type; r.mixer = m.hc_type; r.down_bytes = d.hc_bytes;
+        const auto &d = *wt.find(DOWN), &u = *wt.find(UP), &m = *wt.find(MIXER), &i = *wt.find(INJECT);
+        r.down = d.hc_type; r.up = u.hc_type; r.mixer = m.hc_type; r.inject = i.hc_q8 ? i.hc_type : 0; r.down_bytes = d.hc_bytes;
         cudaStream_t s;
         cudaStreamCreate(&s);
         r.view.resize(NE0 * NE1);
@@ -165,14 +165,20 @@ int main(int argc, char** argv) {
         set_flag("STRATA_NATIVE_DENSE_ARENA", "1");
         const Loaded r = run(tmp.path, IQ4_XS, IQ4_XS, Q8_0);
         check(r.ok && r.down == (int) IQ4_XS && r.priced == r.allocated && r.view == decoded(2), "the same in one arena " + r.err);
+        check(a.inject == 0, "the inject rows get no copy unless asked for");
+    } else if (mode == "inject") {
+        for (const uint32_t type : {F32, Q8_0}) {
+            const Loaded a = run(tmp.path, IQ4_XS, IQ4_XS, Q8_0, type);
+            check(a.ok && a.down == (int) IQ4_XS && a.inject == (int) Q8_0, "inject rows in Q8_0 beside IQ4_XS projections, from type " + std::to_string(type) + " " + a.err);
+            check(a.priced == a.allocated && a.allocated == 3 * Q8 + 2 * IQ4, "priced == allocated (" + std::to_string(a.priced) + ", " + std::to_string(a.allocated) + ")");
+        }
     } else if (mode == "off") {
         const Loaded a = run(tmp.path, IQ4_XS, IQ4_XS, Q8_0);
         check(a.ok && a.down == (int) Q8_0 && a.up == (int) Q8_0, "without the switch the projections become Q8_0 copies " + a.err);
         check(a.priced == a.allocated && a.allocated == 4 * Q8, "priced == allocated, all in Q8_0");
     } else {
         const Loaded a = run(tmp.path, IQ4_XS, IQ4_XS, Q8_0);
-        const char* other = mode == "no-q8" ? "STRATA_HC_Q8=1" : "STRATA_HC_Q8_INJECT";
-        check(!a.ok && a.err.find("STRATA_HC_IQ4XS") != std::string::npos && a.err.find(other) != std::string::npos,
+        check(!a.ok && a.err.find("STRATA_HC_IQ4XS") != std::string::npos && a.err.find("STRATA_HC_Q8=1") != std::string::npos,
               "refused, naming both switches: " + a.err);
     }
     std::printf("native_dense_hc_iq4xs_test %s: %d failed\n", mode.c_str(), g_fail);

@@ -39,17 +39,26 @@ double half(uint16_t h) {
 }
 float bf16(uint16_t b) { const uint32_t u = (uint32_t) b << 16; float f; std::memcpy(&f, &u, 4); return f; }
 
+constexpr int IQ4_XS = 23, Q8_0 = 8;
+const char* name(int type) { return type == Q8_0 ? "Q8_0" : "IQ4_XS"; }
+
 // Random blocks: every code and every 6-bit scale occurs; d is a power of two times 1 .. 2, positive or negative
-std::vector<uint8_t> random_blocks(std::mt19937& rng, size_t values, int exponent) {
-    std::vector<uint8_t> b(values / 256 * 136);
+std::vector<uint8_t> random_blocks(std::mt19937& rng, int type, size_t values, int exponent) {
+    const size_t block = type == Q8_0 ? 34 : 136;
+    std::vector<uint8_t> b(values / (type == Q8_0 ? 32 : 256) * block);
     for (auto& x : b) x = (uint8_t) rng();
-    for (size_t i = 0; i < b.size(); i += 136) {
+    for (size_t i = 0; i < b.size(); i += block) {
         const uint16_t d = (uint16_t) ((rng() & 0x83ff) | (unsigned) (exponent + 15) << 10);
         std::memcpy(&b[i], &d, 2);
     }
     return b;
 }
-double value(const std::vector<uint8_t>& w, size_t i) {   // ggml's dequantize_row_iq4_xs, one value
+double value(const std::vector<uint8_t>& w, int type, size_t i) {   // ggml's dequantize_row_q8_0 / _iq4_xs, one value
+    if (type == Q8_0) {
+        uint16_t h;
+        std::memcpy(&h, &w[i / 32 * 34], 2);
+        return half(h) * (int8_t) w[i / 32 * 34 + 2 + i % 32];
+    }
     const uint8_t* b = &w[i / 256 * 136];
     const int j = (int) (i % 256), sub = j / 32;
     uint16_t d, h;
@@ -74,21 +83,26 @@ template <class T> std::vector<T> download(const T* p, size_t n) {
 constexpr int kGuard = 4096;
 constexpr int kWindows[] = {1, 2, 3, 4, 5, 6, 7, 8, 12};   // 12 (builds with wide windows): read in slices
 
+enum Inject { NONE, BF16, Q8 };   // the inject rows' format
+
 struct Case {
+    int type;
     std::vector<float> R, bo, inj, wn;
     std::vector<uint16_t> wi;
-    std::vector<uint8_t> wd, wu;
+    std::vector<uint8_t> wd, wu, wiq;
     float *dR, *dbo, *dinj, *dwn, *scratch, *lo, *rs, *io, *mix;
     uint16_t* dwi;
-    uint8_t *dwd, *dwu, *image;
-    explicit Case(int T) {
+    uint8_t *dwd, *dwu, *dwiq, *image;
+    Case(int type_, int T) : type(type_) {
         std::mt19937 rng(11);
         std::normal_distribution<float> nd(0.f, 1.f);
         auto fill = [&](std::vector<float>& v, size_t n, float mean, float dev) { v.resize(n); for (auto& x : v) x = mean + dev * nd(rng); };
         fill(R, (size_t) T * D, 0, 1); fill(bo, (size_t) T * N, 0, 0.5f); fill(inj, (size_t) T * HC, 0, 2); fill(wn, D, 1, 0.3f);
         wi.resize((size_t) HC * D);
         for (auto& x : wi) { const float f = 0.02f * nd(rng); uint32_t u; std::memcpy(&u, &f, 4); x = (uint16_t) (u >> 16); }
-        wd = random_blocks(rng, (size_t) LR * D, -14); wu = random_blocks(rng, (size_t) D * LR, -13);
+        const int e = type == Q8_0 ? -10 : -14;   // the scale bits of IQ4_XS add up to 5 more
+        wd = random_blocks(rng, type, (size_t) LR * D, e); wu = random_blocks(rng, type, (size_t) D * LR, e + 1);
+        wiq = random_blocks(rng, Q8_0, (size_t) HC * D, -12); dwiq = upload(wiq);
         dR = upload(R); dbo = upload(bo); dinj = upload(inj); dwn = upload(wn); dwi = upload(wi); dwd = upload(wd); dwu = upload(wu);
         // exactly the room the engine gives a window, then a guard that must stay as it is
         std::vector<float> room((size_t) T * (D + K::kFusedGrScratchPad) + kGuard, NAN);
@@ -97,13 +111,14 @@ struct Case {
         rs = upload(std::vector<float>((size_t) T * HC, NAN)); io = upload(std::vector<float>((size_t) T * HC, NAN));
         image = upload(std::vector<uint8_t>((size_t) T * (N / 32) * 36, 0xff));
     }
-    ~Case() { for (void* p : {(void*) dR, (void*) dbo, (void*) dinj, (void*) dwn, (void*) dwi, (void*) dwd, (void*) dwu, (void*) scratch, (void*) lo, (void*) mix, (void*) rs, (void*) io, (void*) image}) cudaFree(p); }
-    void args(K::FusedGrArgs* a, int T, bool apply, bool inject) const {
+    ~Case() { for (void* p : {(void*) dR, (void*) dbo, (void*) dinj, (void*) dwn, (void*) dwi, (void*) dwd, (void*) dwu, (void*) dwiq, (void*) scratch, (void*) lo, (void*) mix, (void*) rs, (void*) io, (void*) image}) cudaFree(p); }
+    void args(K::FusedGrArgs* a, int T, bool apply, Inject inject) const {
         for (int t = 0; t < T; ++t) {
             a[t] = K::FusedGrArgs();
             a[t].R = a[t].R_out = dR + (size_t) t * D; a[t].apply = apply;
             a[t].bo_prev = dbo + (size_t) t * N; a[t].inj_prev = dinj + (size_t) t * HC;
-            a[t].q8_type = 23; a[t].w_norm = dwn; a[t].q8_down = dwd; a[t].q8_up = dwu; a[t].w_inject = inject ? dwi : nullptr;
+            a[t].q8_type = type; a[t].w_norm = dwn; a[t].q8_down = dwd; a[t].q8_up = dwu; a[t].w_inject = inject ? dwi : nullptr;   // as the engine does: with Q8_0 rows the BF16 ones may be there too
+            a[t].q8_inject = inject == Q8 ? dwiq : nullptr;
             a[t].lo = lo + (size_t) t * LR; a[t].rs = rs + (size_t) t * HC; a[t].inject_out = io + (size_t) t * HC;
             a[t].mixed = mix + (size_t) t * N; a[t].q8_mixed = image + (size_t) t * (N / 32) * 36;
         }
@@ -117,36 +132,37 @@ double rms(const std::vector<float>& got, const std::vector<double>& want) {
     return std::sqrt(n / d);
 }
 
-int parity() {
+int parity(int type) {
     int checks = 0, failed = 0;
     cudaStream_t s;
     ok(cudaStreamCreate(&s), "stream");
-    auto check = [&](const char* what, int T, bool apply, bool inject, double err, double limit) {
+    auto check = [&](const char* what, int T, bool apply, int inject, double err, double limit) {
         ++checks;
-        if (!(err <= limit)) { ++failed; std::printf("FAIL %s, %d tokens, apply %d, inject %d: %.3g (limit %.1g)\n", what, T, apply, inject, err, limit); }
+        if (!(err <= limit)) { ++failed; std::printf("FAIL %s: %s, %d tokens, apply %d, inject %d: %.3g (limit %.1g)\n", name(type), what, T, apply, inject, err, limit); }
     };
     {   // the reference decoder below against the engine's own, which the real models run on: both could share a mistake with the kernel
-        const Case x(1);
+        const Case x(type, 1);
         const size_t n = (size_t) LR * D;
         uint16_t* d = upload(std::vector<uint16_t>(n));
-        K::dequant_bf16(23, x.dwd, 0, LR, D, d, s);
+        if (type == Q8_0) K::fused_gr_dequant_q8_0(x.dwd, d, (int64_t) n / 32, s);
+        else K::dequant_bf16(IQ4_XS, x.dwd, 0, LR, D, d, s);
         ok(cudaStreamSynchronize(s), "dequantize");
         const auto got = download(d, n);
         std::vector<float> f(n);
         std::vector<double> want(n);
-        for (size_t i = 0; i < n; ++i) { f[i] = bf16(got[i]); want[i] = value(x.wd, i); }
-        check("the reference decoder", 0, false, false, rms(f, want), 0.004);   // BF16 keeps 8 bits
+        for (size_t i = 0; i < n; ++i) { f[i] = bf16(got[i]); want[i] = value(x.wd, type, i); }
+        check("the reference decoder", 0, false, NONE, rms(f, want), 0.004);   // BF16 keeps 8 bits
         cudaFree(d);
     }
-    for (const int T : kWindows) if (T <= K::kFusedGrWideT) for (const bool apply : {false, true}) for (const bool inject : {false, true}) {
-        Case x(T);
+    for (const int T : kWindows) if (T <= K::kFusedGrWideT) for (const bool apply : {false, true}) for (const Inject inject : {NONE, BF16, Q8}) {
+        Case x(type, T);
         K::FusedGrArgs a[K::kFusedGrWideT];
         x.args(a, T, apply, inject);
-        if (!K::fused_gr_read_multi(a, T, x.scratch, s)) { std::printf("FAIL: no q8_1 image, %d tokens\n", T); ++failed; }
+        if (!K::fused_gr_read_multi(a, T, x.scratch, s)) { std::printf("FAIL %s: no q8_1 image, %d tokens\n", name(type), T); ++failed; }
         ok(cudaStreamSynchronize(s), "the read");
         std::vector<double> R((size_t) T * D), rs((size_t) T * HC), lo((size_t) T * LR), io((size_t) T * HC), mix((size_t) T * N);
-        std::vector<double> wd(x.wd.size() / 136 * 256), wu(x.wu.size() / 136 * 256);
-        for (size_t i = 0; i < wd.size(); ++i) { wd[i] = value(x.wd, i); wu[i] = value(x.wu, i); }
+        std::vector<double> wd((size_t) LR * D), wu((size_t) D * LR);
+        for (size_t i = 0; i < wd.size(); ++i) { wd[i] = value(x.wd, type, i); wu[i] = value(x.wu, type, i); }
         for (int t = 0; t < T; ++t) {
             std::vector<double> xn(D);
             for (int c = 0; c < HC; ++c) {
@@ -166,7 +182,7 @@ int parity() {
                 v /= HC;
                 lo[t * LR + k] = v / (1 + std::exp(-v));
             }
-            for (int c = 0; c < HC; ++c) { double v = 0; for (int i = 0; i < D; ++i) v += bf16(x.wi[(size_t) c * D + i]) * xn[i]; io[t * HC + c] = v; }
+            for (int c = 0; c < HC; ++c) { double v = 0; for (int i = 0; i < D; ++i) v += (inject == Q8 ? value(x.wiq, Q8_0, (size_t) c * D + i) : bf16(x.wi[(size_t) c * D + i])) * xn[i]; io[t * HC + c] = v; }
             for (int i = 0; i < D; ++i) {
                 double v = 0;
                 for (int k = 0; k < LR; ++k) v += wu[(size_t) i * LR + k] * lo[t * LR + k];
@@ -199,9 +215,9 @@ int parity() {
     {   // the image byte for byte against the separate quantizer's.  A different division shows in about one code in 10^6
         // (q8_1_finite.hpp), so many reads: each adds bo to R once more, so no two give the same values.
         constexpr int T = K::kFusedGrMaxT, kReads = 1200;
-        Case x(T);
+        Case x(type, T);
         K::FusedGrArgs a[T];
-        x.args(a, T, true, false);
+        x.args(a, T, true, NONE);
         const size_t bytes = (size_t) T * (N / 32) * 36;
         uint8_t* want = upload(std::vector<uint8_t>(bytes, 0));
         int differ = 0;
@@ -212,34 +228,32 @@ int parity() {
             const auto u = download(x.image, bytes), v = download(want, bytes);
             for (size_t j = 0; j < bytes; ++j) differ += u[j] != v[j];
         }
-        check("bytes of the q8_1 image unlike native_quantize_q8_1's", T, true, false, differ, 0);
+        check("bytes of the q8_1 image unlike native_quantize_q8_1's", T, true, NONE, differ, 0);
         cudaFree(want);
     }
-    std::printf("fused_gr_iq4xs_parity: %d checks, %d failed\n", checks, failed);
-    return failed ? 1 : 0;
+    std::printf("fused_gr_iq4xs_parity %s: %d checks, %d failed\n", name(type), checks, failed);
+    return failed;
 }
 
 void bench(int iters) {
     constexpr int kSets = 80;   // more weights than the card's cache holds, as the layers of a model
     const int Tm = K::kFusedGrMaxT;
-    Case x(Tm);
-    std::vector<uint8_t> q8((size_t) LR * D / 32 * 34);
-    for (size_t i = 0; i < q8.size(); ++i) q8[i] = i % 34 == 1 ? 0x10 : (uint8_t) (i * 7);
+    const Case xi(IQ4_XS, Tm), xq(Q8_0, Tm);
     std::vector<uint8_t*> w[2][2];
-    for (int c = 0; c < kSets; ++c) { w[0][0].push_back(upload(x.wd)); w[0][1].push_back(upload(x.wu)); w[1][0].push_back(upload(q8)); w[1][1].push_back(upload(q8)); }
+    for (int c = 0; c < kSets; ++c) for (int q = 0; q < 2; ++q) { const Case& x = q ? xq : xi; w[q][0].push_back(upload(x.wd)); w[q][1].push_back(upload(x.wu)); }
     unsigned* cnt = upload(std::vector<unsigned>(N / 32, 0));
     cudaStream_t s;
     ok(cudaStreamCreate(&s), "stream");
     std::vector<unsigned long long> host((size_t) iters * 3);
     unsigned long long* dev = upload(host);
-    for (int T = 1; T <= Tm; ++T) for (int f = 0; f < 2; ++f) {
+    for (int T = 1; T <= Tm; ++T) for (int q = 0; q < 2; ++q) {
+        const Case& x = q ? xq : xi;
         double best[2] = {1e9, 1e9};
         for (int rep = 0; rep < 4; ++rep) {
             for (int i = 0; i < iters; ++i) {
                 K::FusedGrArgs a[K::kFusedGrMaxT];
-                x.args(a, T, true, true);
-                for (int t = 0; t < T; ++t) a[t].q8_type = f ? 8 : 23;
-                for (int t = 0; t < T; ++t) { a[t].q8_down = w[f][0][i % kSets]; a[t].q8_up = w[f][1][i % kSets]; a[t].q8_cnt = cnt; }
+                x.args(a, T, true, BF16);
+                for (int t = 0; t < T; ++t) { a[t].q8_down = w[q][0][i % kSets]; a[t].q8_up = w[q][1][i % kSets]; a[t].q8_cnt = cnt; }
                 K::fused_gr_read_multi(a, T, x.scratch, s, dev, i * 3);
                 K::gpu_stamp(dev, i * 3 + 2, s);
             }
@@ -252,13 +266,13 @@ void bench(int iters) {
                 best[k] = std::fmin(best[k], v[iters / 2]);
             }
         }
-        std::printf("%s, %d tokens: down %5.1f us, up %5.1f us\n", f ? "Q8_0  " : "IQ4_XS", T, best[0], best[1]);
+        std::printf("%s, %d tokens: down %5.1f us, up %5.1f us\n", q ? "Q8_0  " : "IQ4_XS", T, best[0], best[1]);
     }
 }
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (!K::fused_gr_iq4xs_supported(N, HC, LR)) { std::printf("skipped: no IQ4_XS read for this geometry\n"); return 77; }
+    if (!K::fused_gr_iq4xs_supported(N, HC, LR)) { std::printf("skipped: no such read for this geometry\n"); return 77; }
     if (argc > 1 && std::string(argv[1]) == "--bench") { bench(argc > 2 ? std::atoi(argv[2]) : 400); return 0; }
-    return parity();
+    return parity(IQ4_XS) ? 1 : 0;
 }
