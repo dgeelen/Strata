@@ -26596,6 +26596,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HC_Q8_AHEAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/kernels/fused_gr_iq4xs.hpp",
+     "line": 16,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "opt-in: the verify window reads the layers' Q8_0 hyper-connection projections with the kernels of STRATA_HC_IQ4XS (fused_gr_iq4xs.cu), which ask for the next rows' weights before they need them; the sums run in another order, so the last bits differ. Needs STRATA_HC_Q8=1; refused with STRATA_HC_SOA128 and for shapes without 256-wide low rank. CUDA only. [include/strata/kernels/fused_gr_iq4xs.hpp]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HC_Q8_ALL_STAGES",
    "backends": [
     "cuda-hip"

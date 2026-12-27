@@ -14076,7 +14076,7 @@ bool fused_gr_read_planned(cuda_provider::GrSchedule schedule,const FusedGrArgs*
                           float* xn_scratch,void* stream,unsigned long long* stamp_buf,int stamp_i0) {
     (void)schedule;
 #if !defined(STRATA_USE_HIP)
-    if (a != nullptr && n_tok >= 1 && a[0].q8_type == 23) {   // ahead of every read that takes q8_down / q8_up for Q8_0
+    if (a != nullptr && n_tok >= 1 && (a[0].q8_type == 23 || (a[0].q8_ahead && a[0].q8_down != nullptr))) {   // before every read that takes q8_down / q8_up for Q8_0
         bool images = true;
         for (int t0 = 0; t0 < n_tok; t0 += kFusedGrMaxT)
             images &= fused_gr_read_iq4xs(a + t0, n_tok - t0 < kFusedGrMaxT ? n_tok - t0 : kFusedGrMaxT,

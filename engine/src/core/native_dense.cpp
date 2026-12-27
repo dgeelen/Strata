@@ -286,8 +286,8 @@ bool hc_iq4xs_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_HC_IQ4XS"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
-/// Why STRATA_HC_IQ4XS=1 cannot be followed here, or null
-const char* hc_iq4xs_refusal() {
+/// Why STRATA_HC_IQ4XS=1 or STRATA_HC_Q8_AHEAD=1, which share a read, cannot be followed here, or null
+const char* hc_own_read_refusal() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
     return "is CUDA only";
 #else
@@ -1766,10 +1766,10 @@ bool NativeDense::apply_hc_q8_default(const std::vector<std::string>& shards) {
 bool NativeDense::hc_q8_requested() { return hc_q8_env(); }
 
 bool NativeDense::hc_own_read_ok(const std::vector<std::string>& shards, std::string& err) {
-    if (!hc_iq4xs_env()) return true;
-    const char* why = shards.empty() ? "needs --native-dense-gguf" : hc_iq4xs_refusal();
+    if (!hc_iq4xs_env() && !strata::kernels::hc_q8_ahead_env()) return true;
+    const char* why = shards.empty() ? "needs --native-dense-gguf" : hc_own_read_refusal();
     if (why == nullptr) return true;
-    err = std::string("native dense: STRATA_HC_IQ4XS=1 ") + why;
+    err = std::string("native dense: ") + (hc_iq4xs_env() ? "STRATA_HC_IQ4XS=1 " : "STRATA_HC_Q8_AHEAD=1 ") + why;
     return false;
 }
 

@@ -1,10 +1,11 @@
-// src/kernels/cuda/fused_gr_iq4xs.cu - the fused hyper-connection read on IQ4_XS projections (fused_gr_iq4xs.hpp).
+// src/kernels/cuda/fused_gr_iq4xs.cu - the fused hyper-connection read on IQ4_XS or Q8_0 projections (fused_gr_iq4xs.hpp).
 //
-// The weights are cold on every call (each layer has its own), so the time goes into waiting for memory.  `down` and `up`
-// therefore fit a 24-SM card in one wave (up to 4 tokens, the usual windows), issue a group of rows' weights before they need them (the first group ahead of
-// the set-up work, each next group ahead of the current one's arithmetic), and read a row's block with one 4-byte load
-// a lane plus the 8-byte header.  A lane multiplies the same columns in every row, so it keeps their activations in
-// registers: read from shared memory row by row, they would take several times as long as the arithmetic.
+// The weights are cold on every call (each layer has its own), so the time goes into waiting for memory.  `down` and
+// `up` therefore fit a 24-SM card in one wave (up to 4 tokens, the usual windows), issue a group of rows' weights before
+// they need them (the first group ahead of the set-up work, each next group ahead of the current one's arithmetic), and
+// read 256 values of a row with one or two aligned loads a lane plus the scale.  A lane multiplies the same columns in
+// every row, so it keeps their activations in registers: read from shared memory row by row, they would take several times
+// as long as the arithmetic.
 #define STRATA_Q81_FASTMATH_DIV 1   // the q8_1 image divides as native_mmvq.cu (--use_fast_math) does, see q8_1_finite.hpp
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/fused_gr_iq4xs.hpp"
@@ -29,15 +30,14 @@ using s26ts::tsum_token;
 
 constexpr int N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc;
 constexpr int LR = strata::core::kCompiledGeometry.hc_lr, D = N * HC;
-constexpr int QK = 256, BLOCK = 136;             // values and bytes of an IQ4_XS block
+constexpr int QK = 256;                          // values in a block of IQ4_XS, or in 8 blocks of Q8_0: a "block" below
 constexpr int THREADS = 256, WARPS = THREADS / 32;
 // `down` splits the columns into chunks of KC.  Wide chunks keep the partial sums few.
 constexpr int BPC = 1, KC = BPC * QK, CPS = N / KC, NKC = D / KC;   // blocks a chunk; chunks per stream, in all
 constexpr int PR = LR + HC;                      // rows of partial sums per chunk: the projection's, then the injection's
-constexpr int DOWN_GROUPS = 2 * BPC, DOWN_RPW = LR / (WARPS * DOWN_GROUPS), DOWN_AHEAD = 4 / BPC;
+constexpr int DOWN_GROUPS = 2 * BPC, DOWN_RPW = LR / (WARPS * DOWN_GROUPS);
 constexpr int UP_COLS = 32, UP_BLOCKS = N / UP_COLS, UP_RPW = HC * UP_COLS / WARPS;
-constexpr int AHEAD = 2;                         // rows of `up` whose weights are requested together
-constexpr bool SHAPE_OK = LR == QK && N % KC == 0 && KC <= 4 * THREADS && DOWN_RPW % DOWN_AHEAD == 0 && UP_RPW % AHEAD == 0 &&
+constexpr bool SHAPE_OK = LR == QK && N % KC == 0 && KC <= 4 * THREADS &&
                           NKC * (PR + 1) <= D + kFusedGrScratchPad;
 
 struct Args { FusedGrArgs a[kFusedGrMaxT]; };
@@ -47,41 +47,46 @@ static_assert(sizeof(Q81) == 36);
 __host__ __device__ __forceinline__ bool has_inject(const FusedGrArgs& a) { return a.w_inject != nullptr || a.q8_inject != nullptr; }
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
-// A lane's part of one IQ4_XS block: 8 codes, and the block's scales.
+// A weight format says what a lane loads of a block (8 of its codes), and gives the codes as bytes 0 .. 255 that stand
+// 128 above their values, their scale, and the activations they multiply in the same order.
+// DOWN_AHEAD / UP_AHEAD: how many rows' weights are requested together, the fastest on a GTX 1660 Ti; more rows spill
+// registers.
+struct Act { float4 x, y; };
+struct Iq4xs {
+static constexpr int BLOCK = 136, DOWN_AHEAD = 4 / BPC;
+template <int T> static constexpr int UP_AHEAD = 2;
 struct Part { uint32_t code; uint2 head; };
-__device__ __forceinline__ Part load_part(const uint8_t* block, int lane) {
+__device__ static __forceinline__ Part load(const uint8_t* block, int lane) {
     return {__ldg(reinterpret_cast<const uint32_t*>(block + 8) + lane), __ldg(reinterpret_cast<const uint2*>(block))};
 }
-__device__ __forceinline__ float part_scale(const uint2 head, int lane) {
+__device__ static __forceinline__ float scale(const Part& p, int lane) {
+    const uint2 head = p.head;
     const int sub = lane >> 2;   // 32 values a scale, 8 a lane
     const int ls = (int) ((head.y >> (4 * sub)) & 0xfu) | (int) (((head.x >> (16 + 2 * sub)) & 3u) << 4);
     return __half2float(*reinterpret_cast<const __half*>(&head.x)) * (float) (ls - 32);
 }
 // Four codes (16 bits, one a nibble) -> their IQ4 values + 128, a byte each.  A byte permute picks from 8 table bytes
 // by a nibble's low three bits, so both halves of the table are looked up and bit 3 chooses.
-__device__ __forceinline__ uint32_t values4(uint32_t c) {
+__device__ static __forceinline__ uint32_t values4(uint32_t c) {
     const uint32_t sel = c & 0x7777u;
     const uint32_t lo = __byte_perm(0x3f2d1801u, 0x766a5d4fu, sel), hi = __byte_perm(0xa6998d81u, 0xf1d9c5b5u, sel);
     const uint32_t up = __byte_perm(0x0000ff00u, 0u, (c >> 3) & 0x1111u);
     return (lo & ~up) | (hi & up);
 }
-__device__ __forceinline__ uint2 part_values(uint32_t code) { return make_uint2(values4(code & 0xffffu), values4(code >> 16)); }
-// Byte i of `v` (0 .. 255) minus 128 as a float, exactly: the byte becomes the mantissa's low end of 2^23.
-template <int I> __device__ __forceinline__ float value(uint32_t v) {
-    return __uint_as_float(__byte_perm(v, 0x4b000000u, 0x7440u | I)) - 8388736.0f;
-}
-// The activations of a lane's 8 columns, in the order of its codes: a byte holds the values j and j + 16 of its 32.
-struct Act { float4 x, y; };
-__device__ __forceinline__ Act load_act(const float* block, int lane) {
+__device__ static __forceinline__ uint2 values(const Part& p, int) { return make_uint2(values4(p.code & 0xffffu), values4(p.code >> 16)); }
+// a byte holds the values j and j + 16 of its 32
+__device__ static __forceinline__ Act act(const float* block, int lane) {
     const float* xs = block + (lane >> 2) * 32 + (lane & 3) * 4;
     const float4 lo = *reinterpret_cast<const float4*>(xs), hi = *reinterpret_cast<const float4*>(xs + 16);
     return {make_float4(lo.x, hi.x, lo.y, hi.y), make_float4(lo.z, hi.z, lo.w, hi.w)};
 }
-// 256 values in Q8_0, for the injection's rows: 34 bytes a 32 values, an FP16 scale and then the codes.  A lane's 8 codes start 2, 4, 6 or 0 bytes into an 8-byte
+};
+// Q8_0: 34 bytes a 32 values, an FP16 scale and then the codes.  A lane's 8 codes start 2, 4, 6 or 0 bytes into an 8-byte
 // word, by its 32 values' place in the block, so it loads that word and, unless they start it, the next: that one could
 // lie behind the end of the matrix.
 struct Q8_0 {
-static constexpr int BLOCK = 272;
+static constexpr int BLOCK = 272, DOWN_AHEAD = 2;
+template <int T> static constexpr int UP_AHEAD = T == 1 ? 2 : 1;
 struct Part { uint2 a, b; uint16_t d; };
 __device__ static __forceinline__ Part load(const uint8_t* block, int lane) {
     const int head = (lane >> 2) * 34, codes = head + 2 + (lane & 3) * 8;
@@ -101,7 +106,10 @@ __device__ static __forceinline__ Act act(const float* block, int lane) {
     return {xs[0], xs[1]};
 }
 };
-// `values`: a lane's 8 weights as bytes, 128 above their values
+// Byte i of `v` (0 .. 255) minus 128 as a float, exactly: the byte becomes the mantissa's low end of 2^23.
+template <int I> __device__ __forceinline__ float value(uint32_t v) {
+    return __uint_as_float(__byte_perm(v, 0x4b000000u, 0x7440u | I)) - 8388736.0f;
+}
 template <int T, int P>
 __device__ __forceinline__ void dot8(uint2 values, float scale, const Act* act, float (&acc)[P]) {
     const uint32_t a = values.x, b = values.y;
@@ -118,8 +126,10 @@ __device__ __forceinline__ void dot8(uint2 values, float scale, const Act* act, 
 }
 
 // Block (g, kc): the rows of group g (or, g = DOWN_GROUPS, the injection's) against the columns of chunk kc.
-template <int T>
+template <class F, int T>
 __global__ void __launch_bounds__(THREADS, T <= 4 ? 4 : 2) down_kernel(const Args m, float* __restrict__ part, float* __restrict__ ssg) {
+    constexpr int DOWN_AHEAD = F::DOWN_AHEAD, BLOCK = F::BLOCK;
+    static_assert(DOWN_RPW % DOWN_AHEAD == 0);
     constexpr int P = pow2_ceil(T);
     __shared__ __align__(16) float xs[T][KC];
     __shared__ float red[WARPS][T];
@@ -128,7 +138,7 @@ __global__ void __launch_bounds__(THREADS, T <= 4 ? 4 : 2) down_kernel(const Arg
     const bool owner = lane == tsum_lane<P>(tk) && tk < T, inject = g == DOWN_GROUPS;
     const int row0 = (g * WARPS + warp) * DOWN_RPW;
     const uint8_t* w = m.a[0].q8_down + ((size_t) row0 * NKC + kc) * BPC * BLOCK;
-    Part next[DOWN_AHEAD][BPC];
+    typename F::Part next[DOWN_AHEAD][BPC];
     uint4 wi[BPC];             // the injection's row: BF16,
     Q8_0::Part qi[BPC];        // or Q8_0 where the caller has it
     const bool q8_inject = m.a[0].q8_inject != nullptr;
@@ -136,7 +146,7 @@ __global__ void __launch_bounds__(THREADS, T <= 4 ? 4 : 2) down_kernel(const Arg
 #pragma unroll
         for (int i = 0; i < DOWN_AHEAD; ++i)
 #pragma unroll
-            for (int b = 0; b < BPC; ++b) next[i][b] = load_part(w + ((size_t) (r + i) * NKC * BPC + b) * BLOCK, lane);
+            for (int b = 0; b < BPC; ++b) next[i][b] = F::load(w + ((size_t) (r + i) * NKC * BPC + b) * BLOCK, lane);
     };
     if (!inject) {
         request(0);
@@ -211,10 +221,10 @@ __global__ void __launch_bounds__(THREADS, T <= 4 ? 4 : 2) down_kernel(const Arg
 #pragma unroll
     for (int b = 0; b < BPC; ++b)
 #pragma unroll
-        for (int k = 0; k < T; ++k) act[b][k] = load_act(&xs[k][b * QK], lane);
+        for (int k = 0; k < T; ++k) act[b][k] = F::act(&xs[k][b * QK], lane);
 #pragma unroll 1
     for (int r = 0; r < DOWN_RPW; r += DOWN_AHEAD) {
-        Part now[DOWN_AHEAD][BPC];
+        typename F::Part now[DOWN_AHEAD][BPC];
 #pragma unroll
         for (int i = 0; i < DOWN_AHEAD; ++i)
 #pragma unroll
@@ -226,7 +236,7 @@ __global__ void __launch_bounds__(THREADS, T <= 4 ? 4 : 2) down_kernel(const Arg
 #pragma unroll
             for (int k = 0; k < P; ++k) acc[k] = 0.0f;
 #pragma unroll
-            for (int b = 0; b < BPC; ++b) dot8<T>(part_values(now[i][b].code), part_scale(now[i][b].head, lane), act[b], acc);
+            for (int b = 0; b < BPC; ++b) dot8<T>(F::values(now[i][b], lane), F::scale(now[i][b], lane), act[b], acc);
             const float v = tsum<P>(acc, lane);
             if (owner) part[((size_t) tk * NKC + kc) * PR + row0 + r + i] = v;
         }
@@ -269,8 +279,10 @@ __global__ void __launch_bounds__(MID_THREADS) mid_kernel(const Args m, const fl
 }
 
 // Block b: the 32 columns from 32 b of the mixed output, i.e. those rows of the up projection in each stream.
-template <int T>
+template <class F, int T>
 __global__ void __launch_bounds__(THREADS, T <= 4 ? 3 : 2) up_kernel(const Args m) {
+    constexpr int AHEAD = F::template UP_AHEAD<T>, BLOCK = F::BLOCK;
+    static_assert(UP_RPW % AHEAD == 0);
     constexpr int P = pow2_ceil(T);
     __shared__ float mix[T][HC][UP_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, d0 = blockIdx.x * UP_COLS;
@@ -280,11 +292,11 @@ __global__ void __launch_bounds__(THREADS, T <= 4 ? 3 : 2) up_kernel(const Args 
     const int c = warp * UP_RPW / UP_COLS, dd0 = warp * UP_RPW % UP_COLS;
     const size_t i0 = (size_t) c * N + d0 + dd0;
     const uint8_t* w = m.a[0].q8_up + i0 * BLOCK;
-    struct Row { Part w; float R, norm, bo; } next[AHEAD];
+    struct Row { typename F::Part w; float R, norm, bo; } next[AHEAD];
     auto request = [&](int q) {
 #pragma unroll
         for (int r = 0; r < AHEAD; ++r) {
-            next[r].w = load_part(w + (size_t) (q + r) * BLOCK, lane);
+            next[r].w = F::load(w + (size_t) (q + r) * BLOCK, lane);
             next[r].R = next[r].norm = next[r].bo = 0.0f;
             if (owner) {
                 const FusedGrArgs& a = m.a[tk];
@@ -299,7 +311,7 @@ __global__ void __launch_bounds__(THREADS, T <= 4 ? 3 : 2) up_kernel(const Args 
     const float gw = owner && m.a[tk].apply ? 2.0f * sigmoid(m.a[tk].inj_prev[c] / (float) HC) : 0.0f;
     Act act[T];
 #pragma unroll
-    for (int k = 0; k < T; ++k) act[k] = load_act(m.a[k].lo, lane);
+    for (int k = 0; k < T; ++k) act[k] = F::act(m.a[k].lo, lane);
 #pragma unroll 1
     for (int q = 0; q < UP_RPW; q += AHEAD) {
         Row now[AHEAD];
@@ -311,7 +323,7 @@ __global__ void __launch_bounds__(THREADS, T <= 4 ? 3 : 2) up_kernel(const Args 
             float acc[P];
 #pragma unroll
             for (int k = 0; k < P; ++k) acc[k] = 0.0f;
-            dot8<T>(part_values(now[r].w.code), part_scale(now[r].w.head, lane), act, acc);
+            dot8<T>(F::values(now[r].w, lane), F::scale(now[r].w, lane), act, acc);
             const float v = tsum<P>(acc, lane);
             if (owner) {
                 float R = now[r].R;
@@ -339,17 +351,17 @@ __global__ void __launch_bounds__(THREADS, T <= 4 ? 3 : 2) up_kernel(const Args 
     if (lane == 0) y->ds = q8_1_ds(d, sum);
 }
 
-template <int T>
+template <class F, int T>
 void launch(const Args& m, int n_tok, float* part, float* ssg, cudaStream_t st, unsigned long long* stamp, int i0) {
     if (n_tok != T) {
-        if constexpr (T > 1) launch<T - 1>(m, n_tok, part, ssg, st, stamp, i0);
+        if constexpr (T > 1) launch<F, T - 1>(m, n_tok, part, ssg, st, stamp, i0);
         return;
     }
     if (stamp) gpu_stamp(stamp, i0, (void*) st);
-    down_kernel<T><<<dim3(DOWN_GROUPS + (has_inject(m.a[0]) ? 1 : 0), NKC), THREADS, 0, st>>>(m, part, ssg);
+    down_kernel<F, T><<<dim3(DOWN_GROUPS + (has_inject(m.a[0]) ? 1 : 0), NKC), THREADS, 0, st>>>(m, part, ssg);
     if (stamp) gpu_stamp(stamp, i0 + 1, (void*) st);
     mid_kernel<<<T, MID_THREADS, 0, st>>>(m, part, ssg);
-    up_kernel<T><<<UP_BLOCKS, THREADS, 0, st>>>(m);
+    up_kernel<F, T><<<UP_BLOCKS, THREADS, 0, st>>>(m);
 }
 
 }  // namespace
@@ -364,15 +376,25 @@ bool fused_gr_read_iq4xs(const FusedGrArgs* a, int n_tok, float* scratch, void* 
     for (int t = 0; ok && t < n_tok; ++t) {
         const FusedGrArgs& x = m.a[t] = a[t];
         ok = x.R && x.w_norm && x.q8_down && x.q8_up && x.lo && x.rs && x.mixed && (!has_inject(x) || x.inject_out) &&
-             (!x.apply || (x.bo_prev && x.inj_prev && x.R_out)) && x.q8_down == a[0].q8_down && x.q8_up == a[0].q8_up &&
+             (!x.apply || (x.bo_prev && x.inj_prev && x.R_out)) && x.q8_down == a[0].q8_down && x.q8_up == a[0].q8_up && x.q8_type == a[0].q8_type &&
              x.w_inject == a[0].w_inject && x.q8_inject == a[0].q8_inject && x.w_norm == a[0].w_norm;
         q8 = q8 && x.q8_mixed != nullptr;
     }
-    ok = ok && reinterpret_cast<uintptr_t>(a[0].q8_inject) % 8 == 0;
+    ok = ok && (a[0].q8_type == 23 || a[0].q8_type == 8) && reinterpret_cast<uintptr_t>(a[0].q8_down) % 8 == 0 &&
+         reinterpret_cast<uintptr_t>(a[0].q8_up) % 8 == 0 && reinterpret_cast<uintptr_t>(a[0].q8_inject) % 8 == 0;
     if (!ok) { std::fprintf(stderr, "fused_gr_read_iq4xs: invalid arguments\n"); std::exit(1); }
     if (!q8) for (int t = 0; t < n_tok; ++t) m.a[t].q8_mixed = nullptr;
-    if constexpr (SHAPE_OK)
-        launch<kFusedGrMaxT>(m, n_tok, scratch, scratch + (size_t) n_tok * NKC * PR, static_cast<cudaStream_t>(stream), stamp_buf, stamp_i0);
+    if constexpr (SHAPE_OK) {
+        float* ssg = scratch + (size_t) n_tok * NKC * PR;
+        const auto st = static_cast<cudaStream_t>(stream);
+        if (a[0].q8_type == 8) {
+            launch<Q8_0, kFusedGrMaxT>(m, n_tok, scratch, ssg, st, stamp_buf, stamp_i0);
+            // said here and not where the weights are loaded, so that it stands for a read that ran
+            static const bool said = std::fprintf(stderr, "strata: STRATA_HC_Q8_AHEAD=1: Q8_0 hyper-connection projections are read with the "
+                                                          "kernels of STRATA_HC_IQ4XS\n") > 0;
+            (void) said;
+        } else launch<Iq4xs, kFusedGrMaxT>(m, n_tok, scratch, ssg, st, stamp_buf, stamp_i0);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "fused_gr_read_iq4xs: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return q8;

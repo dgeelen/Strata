@@ -146,6 +146,7 @@ bool batch_wide_commit_groups_enabled() {
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/fused_gr_iq4xs.hpp"
 #include "strata/kernels/route_prior.hpp"
 #include "strata/kernels/cvec.hpp"
 #ifdef STRATA_WITH_LOOP
@@ -3162,7 +3163,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     a.w_norm = (const float*) wn[half]->data; a.w_down = (const uint16_t*) wd[half]->data;
                     a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
                     a.q8_down = (const uint8_t*) wd[half]->hc_q8; a.q8_up = (const uint8_t*) wu[half]->hc_q8;
-                    a.q8_inject = (const uint8_t*) wi[half]->hc_q8; a.q8_type = wd[half]->hc_type;
+                    a.q8_inject = (const uint8_t*) wi[half]->hc_q8; a.q8_type = wd[half]->hc_type; a.q8_ahead = strata::kernels::hc_q8_ahead_env();
                     a.s_down = wd[half]->q8_scale; a.s_up = wu[half]->q8_scale;
                     a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
                     a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
@@ -3185,7 +3186,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.w_norm = (const float*) wn[half]->data; a.w_down = (const uint16_t*) wd[half]->data;
                 a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
                 a.q8_down = (const uint8_t*) wd[half]->hc_q8; a.q8_up = (const uint8_t*) wu[half]->hc_q8;
-                a.q8_inject = (const uint8_t*) wi[half]->hc_q8; a.q8_type = wd[half]->hc_type;
+                a.q8_inject = (const uint8_t*) wi[half]->hc_q8; a.q8_type = wd[half]->hc_type; a.q8_ahead = strata::kernels::hc_q8_ahead_env();
                 a.s_down = wd[half]->q8_scale; a.s_up = wu[half]->q8_scale;
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
                 a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;

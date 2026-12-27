@@ -1,9 +1,9 @@
-// src/kernels/fused_gr_iq4xs_parity.cpp - the hyper-connection read on IQ4_XS projections (fused_gr_iq4xs.hpp) against
-// the formulas of fused_gr.hpp in double precision on the CPU, which decodes the blocks by ggml's reference.  Every
+// src/kernels/fused_gr_iq4xs_parity.cpp - the hyper-connection read of fused_gr_iq4xs.hpp, on IQ4_XS and on Q8_0
+// projections, against the formulas of fused_gr.hpp in double precision on the CPU, which decodes the blocks by ggml's reference.  Every
 // output is compared: lo, rs, inject, mixed, the in-place R and the q8_1 image.
 //
 //     fused_gr_iq4xs_parity                     rc 77 (skipped) when the build has no such read
-//     fused_gr_iq4xs_parity --bench [iters]     its time on cold weights beside the Q8_0 read's (two stamps included)
+//     fused_gr_iq4xs_parity --bench [iters]     its time on cold weights beside the usual Q8_0 read's (two stamps included)
 #include <cuda_runtime.h>   // first: verify_kernels.hpp uses cudaEvent_t without including it
 
 #include "strata/core/geometry.hpp"
@@ -117,7 +117,7 @@ struct Case {
             a[t] = K::FusedGrArgs();
             a[t].R = a[t].R_out = dR + (size_t) t * D; a[t].apply = apply;
             a[t].bo_prev = dbo + (size_t) t * N; a[t].inj_prev = dinj + (size_t) t * HC;
-            a[t].q8_type = type; a[t].w_norm = dwn; a[t].q8_down = dwd; a[t].q8_up = dwu; a[t].w_inject = inject ? dwi : nullptr;   // as the engine does: with Q8_0 rows the BF16 ones may be there too
+            a[t].q8_type = type; a[t].q8_ahead = true; a[t].w_norm = dwn; a[t].q8_down = dwd; a[t].q8_up = dwu; a[t].w_inject = inject ? dwi : nullptr;   // as the engine does: with Q8_0 rows the BF16 ones may be there too
             a[t].q8_inject = inject == Q8 ? dwiq : nullptr;
             a[t].lo = lo + (size_t) t * LR; a[t].rs = rs + (size_t) t * HC; a[t].inject_out = io + (size_t) t * HC;
             a[t].mixed = mix + (size_t) t * N; a[t].q8_mixed = image + (size_t) t * (N / 32) * 36;
@@ -192,6 +192,17 @@ int parity(int type) {
         const auto guard = download(x.scratch + (size_t) T * (D + K::kFusedGrScratchPad), kGuard);
         check("room behind the scratch", T, apply, inject, std::all_of(guard.begin(), guard.end(), [](float f) { return f == 42.0f; }) ? 0 : 1, 0);
         const auto got = download(x.mix, (size_t) T * N);
+        if (type == Q8_0 && T <= K::kFusedGrMaxT) {   // q8_ahead reaches the read under test: that read's own bits, and not the usual one's
+            for (const bool usual : {false, true}) {
+                Case y(type, T);
+                y.args(a, T, apply, inject);
+                for (int t = 0; t < T; ++t) a[t].q8_ahead = false;
+                if (usual) K::fused_gr_read_multi(a, T, y.scratch, s); else K::fused_gr_read_iq4xs(a, T, y.scratch, s);
+                ok(cudaStreamSynchronize(s), "the read to compare with");
+                const bool same = download(y.mix, (size_t) T * N) == got;
+                check(usual ? "other bits than the usual read's" : "the bits of fused_gr_read_iq4xs", T, apply, inject, same == usual, 0);
+            }
+        }
         check("rs", T, apply, inject, rms(download(x.rs, (size_t) T * HC), rs), 1e-6);
         check("lo", T, apply, inject, rms(download(x.lo, (size_t) T * LR), lo), 1e-5);
         check("mixed", T, apply, inject, rms(got, mix), 1e-5);
@@ -246,13 +257,15 @@ void bench(int iters) {
     ok(cudaStreamCreate(&s), "stream");
     std::vector<unsigned long long> host((size_t) iters * 3);
     unsigned long long* dev = upload(host);
-    for (int T = 1; T <= Tm; ++T) for (int q = 0; q < 2; ++q) {
+    for (int T = 1; T <= Tm; ++T) for (int f = 0; f < 3; ++f) {   // f 2: the usual Q8_0 read
+        const int q = f > 0;
         const Case& x = q ? xq : xi;
         double best[2] = {1e9, 1e9};
         for (int rep = 0; rep < 4; ++rep) {
             for (int i = 0; i < iters; ++i) {
                 K::FusedGrArgs a[K::kFusedGrMaxT];
                 x.args(a, T, true, BF16);
+                for (int t = 0; t < T; ++t) a[t].q8_ahead = f < 2;
                 for (int t = 0; t < T; ++t) { a[t].q8_down = w[q][0][i % kSets]; a[t].q8_up = w[q][1][i % kSets]; a[t].q8_cnt = cnt; }
                 K::fused_gr_read_multi(a, T, x.scratch, s, dev, i * 3);
                 K::gpu_stamp(dev, i * 3 + 2, s);
@@ -266,7 +279,7 @@ void bench(int iters) {
                 best[k] = std::fmin(best[k], v[iters / 2]);
             }
         }
-        std::printf("%s, %d tokens: down %5.1f us, up %5.1f us\n", q ? "Q8_0  " : "IQ4_XS", T, best[0], best[1]);
+        std::printf("%s, %d tokens: down %5.1f us, up %5.1f us\n", f == 0 ? "IQ4_XS     " : f == 1 ? "Q8_0, ahead" : "Q8_0, usual", T, best[0], best[1]);
     }
 }
 }  // namespace
@@ -274,5 +287,5 @@ void bench(int iters) {
 int main(int argc, char** argv) {
     if (!K::fused_gr_iq4xs_supported(N, HC, LR)) { std::printf("skipped: no such read for this geometry\n"); return 77; }
     if (argc > 1 && std::string(argv[1]) == "--bench") { bench(argc > 2 ? std::atoi(argv[2]) : 400); return 0; }
-    return parity(IQ4_XS) ? 1 : 0;
+    return parity(IQ4_XS) + parity(Q8_0) ? 1 : 0;
 }
