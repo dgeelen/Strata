@@ -1,6 +1,6 @@
 // src/kernels/cuda/fused_gr_iq4xs.cu - the fused hyper-connection read on IQ4_XS projections (fused_gr_iq4xs.hpp).
 //
-// The weights are cold on every call (each layer has its own), so the time goes into waiting for memory.  Both kernels
+// The weights are cold on every call (each layer has its own), so the time goes into waiting for memory.  `down` and `up`
 // therefore fit a 24-SM card in one wave (up to 4 tokens, the usual windows), issue a group of rows' weights before they need them (the first group ahead of
 // the set-up work, each next group ahead of the current one's arithmetic), and read a row's block with one 4-byte load
 // a lane plus the 8-byte header.  A lane multiplies the same columns in every row, so it keeps their activations in
@@ -31,7 +31,7 @@ constexpr int N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCo
 constexpr int LR = strata::core::kCompiledGeometry.hc_lr, D = N * HC;
 constexpr int QK = 256, BLOCK = 136;             // values and bytes of an IQ4_XS block
 constexpr int THREADS = 256, WARPS = THREADS / 32;
-// `down` splits the columns into chunks of KC.  Wide chunks keep the partial sums few: every block of `up` adds them up.
+// `down` splits the columns into chunks of KC.  Wide chunks keep the partial sums few.
 constexpr int BPC = 1, KC = BPC * QK, CPS = N / KC, NKC = D / KC;   // blocks a chunk; chunks per stream, in all
 constexpr int PR = LR + HC;                      // rows of partial sums per chunk: the projection's, then the injection's
 constexpr int DOWN_GROUPS = 2 * BPC, DOWN_RPW = LR / (WARPS * DOWN_GROUPS), DOWN_AHEAD = 4 / BPC;
@@ -194,12 +194,46 @@ __global__ void __launch_bounds__(THREADS, T <= 4 ? 4 : 2) down_kernel(const Arg
     }
 }
 
+// Block k: token k's scales, low-rank vector and injection from the partial sums, once for all blocks of `up`: in each
+// of them the sums would be as much to read as the weights.  A thread has one row of partial sums.
+constexpr int MID_THREADS = (PR + 31) / 32 * 32;
+__global__ void __launch_bounds__(MID_THREADS) mid_kernel(const Args m, const float* __restrict__ part, const float* __restrict__ ssg) {
+    __shared__ float rs[HC];
+    const int r = threadIdx.x, k = blockIdx.x;
+    const FusedGrArgs& a = m.a[k];
+    const bool mine = r < LR || (r < PR && a.w_inject != nullptr);
+    float p[NKC];
+#pragma unroll
+    for (int j = 0; j < NKC; ++j) p[j] = mine ? part[((size_t) k * NKC + j) * PR + r] : 0.0f;
+    if (r < HC) {
+        float ss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < CPS; ++j) ss += ssg[k * NKC + r * CPS + j];
+        a.rs[r] = rs[r] = rsqrtf(ss / (float) N + a.eps);
+    }
+    __syncthreads();
+    if (!mine) return;
+    float sum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < HC; ++s) {
+        float v = 0.0f;
+#pragma unroll
+        for (int j = 0; j < CPS; ++j) v += p[s * CPS + j];
+        sum = fmaf(rs[s], v, sum);
+    }
+    if (r < LR) {
+        const float x = sum / (float) HC;
+        a.lo[r] = x / (1.0f + __expf(-x));
+    } else {
+        a.inject_out[r - LR] = sum;
+    }
+}
+
 // Block b: the 32 columns from 32 b of the mixed output, i.e. those rows of the up projection in each stream.
 template <int T>
-__global__ void __launch_bounds__(THREADS, T <= 4 ? 3 : 2) up_kernel(const Args m, const float* __restrict__ part, const float* __restrict__ ssg) {
+__global__ void __launch_bounds__(THREADS, T <= 4 ? 3 : 2) up_kernel(const Args m) {
     constexpr int P = pow2_ceil(T);
-    __shared__ __align__(16) float lo[T][LR];
-    __shared__ float rs[T][HC], gw[T][HC], mix[T][HC][UP_COLS];
+    __shared__ float mix[T][HC][UP_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, d0 = blockIdx.x * UP_COLS;
     const int tk = tsum_token<P>(lane);
     const bool owner = lane == tsum_lane<P>(tk) && tk < T;
@@ -222,42 +256,11 @@ __global__ void __launch_bounds__(THREADS, T <= 4 ? 3 : 2) up_kernel(const Args 
         }
     };
     request(0);
-    if (t < T * HC) {
-        const int k = t / HC, s = t - k * HC;
-        float ss = 0.0f;
-#pragma unroll
-        for (int j = 0; j < CPS; ++j) ss += ssg[k * NKC + s * CPS + j];
-        const float r = rsqrtf(ss / (float) N + m.a[k].eps);
-        rs[k][s] = r;
-        gw[k][s] = m.a[k].apply ? 2.0f * sigmoid(m.a[k].inj_prev[s] / (float) HC) : 0.0f;
-        if (blockIdx.x == 0) m.a[k].rs[s] = r;
-    }
-    __syncthreads();
-    for (int i = t; i < T * PR; i += THREADS) {
-        const int k = i / PR, r = i - k * PR;
-        if (r >= LR && (blockIdx.x != 0 || m.a[k].w_inject == nullptr)) continue;
-        float p[NKC], sum = 0.0f;
-#pragma unroll
-        for (int j = 0; j < NKC; ++j) p[j] = part[((size_t) k * NKC + j) * PR + r];
-#pragma unroll
-        for (int s = 0; s < HC; ++s) {
-            float v = 0.0f;
-#pragma unroll
-            for (int j = 0; j < CPS; ++j) v += p[s * CPS + j];
-            sum = fmaf(rs[k][s], v, sum);
-        }
-        if (r < LR) {
-            const float x = sum / (float) HC, y = x / (1.0f + __expf(-x));
-            lo[k][r] = y;
-            if (blockIdx.x == 0) m.a[k].lo[r] = y;
-        } else {
-            m.a[k].inject_out[r - LR] = sum;
-        }
-    }
-    __syncthreads();
+    const float rs = owner ? m.a[tk].rs[c] : 0.0f;
+    const float gw = owner && m.a[tk].apply ? 2.0f * sigmoid(m.a[tk].inj_prev[c] / (float) HC) : 0.0f;
     Act act[T];
 #pragma unroll
-    for (int k = 0; k < T; ++k) act[k] = load_act(lo[k], lane);
+    for (int k = 0; k < T; ++k) act[k] = load_act(m.a[k].lo, lane);
 #pragma unroll 1
     for (int q = 0; q < UP_RPW; q += AHEAD) {
         Row now[AHEAD];
@@ -273,8 +276,8 @@ __global__ void __launch_bounds__(THREADS, T <= 4 ? 3 : 2) up_kernel(const Args 
             const float v = tsum<P>(acc, lane);
             if (owner) {
                 float R = now[r].R;
-                if (m.a[tk].apply) { R = fmaf(now[r].bo, gw[tk][c], R); m.a[tk].R_out[i0 + q + r] = R; }
-                mix[tk][c][dd0 + q + r] = R * now[r].norm * rs[tk][c] * sigmoid(v);
+                if (m.a[tk].apply) { R = fmaf(now[r].bo, gw, R); m.a[tk].R_out[i0 + q + r] = R; }
+                mix[tk][c][dd0 + q + r] = R * now[r].norm * rs * sigmoid(v);
             }
         }
     }
@@ -306,7 +309,8 @@ void launch(const Args& m, int n_tok, float* part, float* ssg, cudaStream_t st, 
     if (stamp) gpu_stamp(stamp, i0, (void*) st);
     down_kernel<T><<<dim3(DOWN_GROUPS + (m.a[0].w_inject != nullptr ? 1 : 0), NKC), THREADS, 0, st>>>(m, part, ssg);
     if (stamp) gpu_stamp(stamp, i0 + 1, (void*) st);
-    up_kernel<T><<<UP_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+    mid_kernel<<<T, MID_THREADS, 0, st>>>(m, part, ssg);
+    up_kernel<T><<<UP_BLOCKS, THREADS, 0, st>>>(m);
 }
 
 }  // namespace
