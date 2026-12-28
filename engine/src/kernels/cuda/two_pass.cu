@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -265,6 +266,287 @@ void tp_activations(const uint16_t* X, int64_t ldx, int64_t K, int64_t T, float*
     tp_activations_kernel<BF16><<<dim3((nb + TP_WAVES - 1) / TP_WAVES, (unsigned) std::min<int64_t>(T, 65535)), TP_WAVES * 32, 0, s>>>(X, ldx, nb, columns + K, out, scale, (int) T);
 }
 
+// ---- experts ----
+//
+// The same two passes for a launch of experts: gate and up, then down.  Without shared memory a wave has nothing in common with its neighbours, so a block takes
+// eight consecutive pairs of (128 rows, 16 tokens of one expert) whichever experts those belong to, and only an expert's last 16 leave places empty.
+struct TpExperts {   // a launch: the caller's arrays and the parts of the scratch
+    const unsigned long long* blob;
+    const int32_t *start, *n, *dst, *tok;
+    const block_q8_1* x;
+    float* out;
+    int32_t* group;                       // [n + 1]: every expert's first group of 16 tokens
+    int4 *w_gu, *w_down, *a, *h;          // unpacked weights, activations, hidden features; laid out as the dense kernels' (one expert after the other)
+    float *ws_gu, *ws_down, *as, *hs;     // their scales; the hidden features have one per 64
+    float *down, *up_max;                 // 1 / a column's multiplier; the largest multiplier of every 32 columns
+    uint16_t* up;                         // the multipliers, FP16
+    int n_ff, n_embd;
+    size_t gu_row, d_row, up_off, down_off;
+};
+constexpr int TP_FEATURES = 64;   // hidden features that share a scale: what one wave makes
+
+// the last i in [0, n) with off[i] <= v; experts without tokens share their successor's offset and are passed over
+__device__ __forceinline__ int tp_find(const int32_t* off, int n, int v) {
+    int lo = 0, hi = n - 1;
+    while (lo < hi) {
+        const int m = (lo + hi + 1) >> 1;
+        if (off[m] <= v) lo = m; else hi = m - 1;
+    }
+    return lo;
+}
+
+// one thread does it: at most a few dozen experts a launch
+__global__ void tp_groups_kernel(TpExperts c) {
+    if (threadIdx.x != 0) return;
+    const int n = *c.n;
+    int s = 0;
+    for (int g = 0; g < n; ++g) {
+        c.group[g] = s;
+        s += (c.start[g + 1] - c.start[g] + TP_TOKENS - 1) / TP_TOKENS;
+    }
+    c.group[n] = s;
+}
+
+// tp_columns_kernel for activations that are int8 already.  The multipliers run up to 1 and are stored in FP16, as the weights are unpacked there; about
+// 512 tokens of the launch are looked at.
+__global__ void tp_expert_columns_kernel(TpExperts c) {
+    __shared__ float part[TP_WAVES][TP_BLOCK];
+    __shared__ float top[TP_WAVES];
+    const int b = blockIdx.x, lane = threadIdx.x & 31, wave = threadIdx.x >> 5, col = threadIdx.x;
+    const int first = c.start[0], last = c.start[*c.n], step = max(1, (last - first) / 512);
+    float m[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) m[j] = 0.0f;
+#pragma unroll 2
+    for (int e = first + wave * step; e < last; e += TP_WAVES * step) {
+        const block_q8_1* const p = c.x + (size_t) c.tok[e] * (c.n_embd / 32) + 8 * b + (lane >> 2);
+        const float d = __uint_as_float(*(const uint32_t*) &p->ds);
+        const uint32_t v[2] = {((const uint32_t*) p->qs)[2 * (lane & 3)], ((const uint32_t*) p->qs)[2 * (lane & 3) + 1]};
+        if (!(fabsf(d) <= FLT_MAX)) continue;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) m[j] = fmaxf(m[j], fabsf(d * (float) (int8_t) (v[j >> 2] >> (8 * (j & 3)))));
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) part[wave][8 * lane + j] = m[j];
+    __syncthreads();
+    float a = 0.0f;
+#pragma unroll
+    for (int i = 0; i < TP_WAVES; ++i) a = fmaxf(a, part[i][col]);
+    float t = a;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) t = fmaxf(t, __shfl_xor_sync(0xffffffffu, t, o));
+    if (lane == 0) top[wave] = t;
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < TP_WAVES; ++i) t = fmaxf(t, top[i]);
+    const __half h = __float2half(t > 0.0f ? fmaxf(sqrtf(a / t), 1.0f / 32.0f) : 1.0f);
+    float u = __half2float(h);
+    c.up[TP_BLOCK * b + col] = __half_as_ushort(h);
+    c.down[TP_BLOCK * b + col] = 1.0f / u;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) u = fmaxf(u, __shfl_xor_sync(0xffffffffu, u, o));
+    if (lane == 0) c.up_max[TP_WAVES * b + wave] = u;
+}
+
+// a CUDA block is one entry, a wave one block of 256 of its values
+__global__ void tp_gather_kernel(TpExperts c) {
+    const int lane = threadIdx.x & 31, n = *c.n, nb = c.n_embd / TP_BLOCK, e = c.start[0] + blockIdx.x, b = blockIdx.y * TP_WAVES + (threadIdx.x >> 5);
+    if (e >= c.start[n] || b >= nb) return;
+    const int g = tp_find(c.start, n, e), at = c.group[g] * TP_TOKENS + e - c.start[g], group = at / TP_TOKENS, j = at % TP_TOKENS;
+    const block_q8_1* const p = c.x + (size_t) c.tok[e] * (c.n_embd / 32) + 8 * b + (lane >> 2);
+    const float d = __uint_as_float(*(const uint32_t*) &p->ds);
+    const uint32_t w[2] = {((const uint32_t*) p->qs)[2 * (lane & 3)], ((const uint32_t*) p->qs)[2 * (lane & 3) + 1]};
+    const float4 u0 = *(const float4*) (c.down + TP_BLOCK * b + 8 * lane), u1 = *(const float4*) (c.down + TP_BLOCK * b + 8 * lane + 4);
+    const float u[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+    float v[8], top = fabsf(d) <= FLT_MAX ? 0.0f : INFINITY;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v[i] = d * u[i] * (float) (int8_t) (w[i >> 2] >> (8 * (i & 3)));
+        top = fmaxf(top, fabsf(v[i]));
+    }
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
+    const float inv = top > 0.0f ? 127.0f / top : 0.0f;
+    uint32_t q[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) q[i] = tp_code(v[4 * i], inv) | tp_code(v[4 * i + 1], inv) << 8 | tp_code(v[4 * i + 2], inv) << 16 | tp_code(v[4 * i + 3], inv) << 24;
+    const size_t block = (size_t) group * nb + b;
+    ((uint2*) (c.a + (block * TP_PIECES + (lane >> 1)) * TP_TOKENS + j))[lane & 1] = make_uint2(q[0], q[1]);
+    if (lane == 0) c.as[block * TP_TOKENS + j] = top <= FLT_MAX ? top * (1.0f / 127.0f) : NAN;
+}
+
+__device__ __forceinline__ __half2 tp_half2(uint32_t v) { return *(__half2*) &v; }
+__device__ __forceinline__ uint32_t tp_bits(__half2 v) { return *(uint32_t*) &v; }
+
+// IQ4_XS to int8 with one scale per 256.  Every expert's weights are unpacked for that expert alone, so this pass is made for speed: a thread takes one row's
+// block of 256 and a wave 32 neighbouring rows, which makes its stores contiguous; the products run on the FP16 pipe, and adding 1,536 there leaves the
+// rounded value in the low byte.  The scale comes from a bound, not from the values: the table reaches 127, so a sub-block of 32 stays within
+// 127 x |its scale| x the largest multiplier of its columns.
+template <bool GU>
+__global__ void tp_expert_weights_kernel(TpExperts c) {
+    const int nb = (GU ? c.n_embd : c.n_ff) / TP_BLOCK, groups = (GU ? 2 * c.n_ff : c.n_embd) / TP_ROWS;
+    const int i = blockIdx.x * TP_WAVES + (threadIdx.x >> 5), lane = threadIdx.x & 31, per_expert = groups * nb * 4;   // i counts (expert, 128 rows, block, 32 rows)
+    const int g = i / per_expert;
+    if (g >= *c.n) return;
+    const int in = i % per_expert, b = (in >> 2) % nb, r = (in >> 2) / nb, row = 32 * (in & 3) + lane;
+    if (c.blob[g] == 0) return;   // an expert whose weights are missing: the down product writes its zeros
+    // gate and up: every 128 rows are 64 gate rows and the 64 up rows of the same features
+    const size_t off = GU ? (row >= TP_FEATURES ? c.up_off : (size_t) 0) + (size_t) (TP_FEATURES * r + row % TP_FEATURES) * c.gu_row : c.down_off + (size_t) (TP_ROWS * r + row) * c.d_row;
+    I8P const p = I8_GPTR(c.blob[g]) + off + (size_t) b * 136;
+    // the block's 136 bytes in nine 16-byte loads from the 16-byte boundary at or below them: 8 bytes below in odd blocks
+    const int odd = b & 1;
+    uint32_t w[32], z[36];
+#pragma unroll
+    for (int k = 0; k < 9; ++k) {
+        const uint4 l = i8_ld128(p - 8 * odd + 16 * k);
+        z[4 * k] = l.x; z[4 * k + 1] = l.y; z[4 * k + 2] = l.z; z[4 * k + 3] = l.w;
+    }
+    const uint32_t head[2] = {odd ? z[2] : z[0], odd ? z[3] : z[1]};
+#pragma unroll
+    for (int k = 0; k < 32; ++k) w[k] = odd ? z[4 + k] : z[2 + k];
+    float m[8], top = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        m[k] = (float) ((int) (((head[1] >> (4 * k)) & 15u) | (((head[0] >> (16 + 2 * k)) & 3u) << 4)) - 32);
+        top = fmaxf(top, fabsf(m[k]) * (GU ? c.up_max[TP_WAVES * b + k] : 1.0f));
+    }
+    const float inv = top > 0.0f ? 1.0f / top : 0.0f;
+    const __half2 magic = __float2half2_rn(1536.0f);
+    // kvalues_iq4nl as FP16, its low and its high bytes: i8_table16 looks both up, so weights become FP16 without a conversion
+    const uint32_t nl_low[4] = {0x103080F0u, 0x00806020u, 0xC0408000u, 0x109050A0u}, nl_high[4] = {0xD4D5D6D7u, 0xC9CDD0D2u, 0x504E4A3Cu, 0x57555452u};
+    int4* const o = (GU ? c.w_gu : c.w_down) + ((size_t) (g * groups + r) * nb + b) * TP_PIECES * TP_ROWS + row;
+#pragma unroll   // in full: w[] indexed by a running k would live in local memory, and cost as much as the rest of the pass
+    for (int k = 0; k < 8; ++k) {
+        const __half2 scale = __float2half2_rn(m[k] * inv);
+        uint32_t y[8], up[16];
+        if constexpr (GU) {
+            const uint4* const u = (const uint4*) (c.up + TP_BLOCK * b + 32 * k);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { const uint4 l = u[j]; up[4 * j] = l.x; up[4 * j + 1] = l.y; up[4 * j + 2] = l.z; up[4 * j + 3] = l.w; }
+        }
+        const auto four = [&](uint32_t low, uint32_t high, int at) {   // the FP16 bytes of values 4 at .. 4 at + 3
+            __half2 s0 = scale, s1 = scale;
+            if constexpr (GU) { s0 = __hmul2(scale, tp_half2(up[2 * at])); s1 = __hmul2(scale, tp_half2(up[2 * at + 1])); }
+            const __half2 v0 = __hfma2(tp_half2(__byte_perm(low, high, 0x5140)), s0, magic), v1 = __hfma2(tp_half2(__byte_perm(low, high, 0x7362)), s1, magic);
+            return __byte_perm(tp_bits(v0), tp_bits(v1), 0x6420);
+        };
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t ll, lh, hl, hh;
+            i8_table16(w[4 * k + j], nl_low, ll, lh);
+            i8_table16(w[4 * k + j], nl_high, hl, hh);
+            y[j] = four(ll, hl, j);
+            y[4 + j] = four(lh, hh, 4 + j);
+        }
+        o[2 * k * TP_ROWS] = make_int4((int) y[0], (int) y[1], (int) y[2], (int) y[3]);
+        o[(2 * k + 1) * TP_ROWS] = make_int4((int) y[4], (int) y[5], (int) y[6], (int) y[7]);
+    }
+    (GU ? c.ws_gu : c.ws_down)[((size_t) (g * groups + r) * nb + b) * TP_ROWS + row] = top * i8_half(head[0]);
+}
+
+// tp_dot_kernel for a launch.  Gate and up end in the hidden features, quantized per 64 where the down product reads them, so that one makes a float every 64
+// values instead of 256.
+template <bool GU>
+__global__ void __launch_bounds__(TP_WAVES * 32, 1) tp_expert_dot_kernel(TpExperts c) {
+    constexpr int PIECES = GU ? TP_PIECES : TP_FEATURES / 16;   // pieces that share an activation scale
+    const int nb = (GU ? c.n_embd : c.n_ff) / TP_BLOCK, groups = (GU ? 2 * c.n_ff : c.n_embd) / TP_ROWS, lane = threadIdx.x & 31, n = *c.n, total = c.group[n];
+    const int i0 = blockIdx.x * TP_WAVES + (threadIdx.x >> 5);
+    if (i0 >= groups * total) return;   // the grid is made for the most groups of tokens the entries can need
+    const int r = i0 / total, t = i0 % total, g = tp_find(c.group, n, t);
+    const int e0 = c.start[g] + (t - c.group[g]) * TP_TOKENS, here = min(TP_TOKENS, c.start[g + 1] - e0);
+    const int4* w = (GU ? c.w_gu : c.w_down) + (size_t) (g * groups + r) * nb * TP_PIECES * TP_ROWS + lane;
+    const float* const ws = (GU ? c.ws_gu : c.ws_down) + (size_t) (g * groups + r) * nb * TP_ROWS + lane;
+    const int4* a = (GU ? c.a : c.h) + (size_t) t * nb * TP_PIECES * TP_TOKENS;
+    const float* as = (GU ? c.as : c.hs) + (size_t) t * nb * (TP_PIECES / PIECES) * TP_TOKENS;
+    float acc[TP_TOKENS][4];
+    int q[TP_TOKENS][4];
+#pragma unroll
+    for (int j = 0; j < TP_TOKENS; ++j)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[j][i] = 0.0f;
+#pragma unroll 1
+    for (int b = 0; b < nb * (TP_PIECES / PIECES); ++b) {
+#pragma unroll
+        for (int j = 0; j < TP_TOKENS; ++j)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) q[j][i] = I8B_MAGIC;
+#pragma unroll 2
+        for (int p = 0; p < PIECES; ++p) {
+            int4 l[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) l[i] = w[32 * i];
+#pragma unroll
+            for (int j = 0; j < TP_TOKENS; ++j) {
+                const int4 v = a[j];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    q[j][i] = ggml_cuda_dp4a(l[i].w, v.w, ggml_cuda_dp4a(l[i].z, v.z, ggml_cuda_dp4a(l[i].y, v.y, ggml_cuda_dp4a(l[i].x, v.x, q[j][i]))));
+            }
+            w += TP_ROWS;
+            a += TP_TOKENS;
+        }
+        const float* const sb = ws + TP_ROWS * (b / (TP_PIECES / PIECES));
+        float k[4], start[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { k[i] = sb[32 * i]; start[i] = -TP_MAGIC * k[i]; }
+#pragma unroll
+        for (int j = 0; j < TP_TOKENS; ++j) {
+            const float s = as[j];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[j][i] = fmaf(fmaf(__int_as_float(q[j][i]), k[i], start[i]), s, acc[j][i]);
+        }
+        as += TP_TOKENS;
+    }
+    if constexpr (GU) {   // rows 0, 1: this lane's gate features (lane, lane + 32); rows 2, 3: up's
+        const int hb = c.n_ff / TP_BLOCK;
+#pragma unroll
+        for (int j = 0; j < TP_TOKENS; ++j) {
+            const float h0 = acc[j][0] / (1.0f + __expf(-acc[j][0])) * acc[j][2], h1 = acc[j][1] / (1.0f + __expf(-acc[j][1])) * acc[j][3];
+            float top = fabsf(h0) <= FLT_MAX && fabsf(h1) <= FLT_MAX ? fmaxf(fabsf(h0), fabsf(h1)) : INFINITY;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
+            const float inv = top > 0.0f ? 127.0f / top : 0.0f;
+            int8_t* const o = (int8_t*) (c.h + ((size_t) t * hb * TP_PIECES + r * 4 + (lane >> 4)) * TP_TOKENS + j) + (lane & 15);
+            o[0] = (int8_t) tp_code(h0, inv);
+            o[2 * TP_TOKENS * 16] = (int8_t) tp_code(h1, inv);
+            if (lane == 0) c.hs[((size_t) t * hb * (TP_BLOCK / TP_FEATURES) + r) * TP_TOKENS + j] = top <= FLT_MAX ? top * (1.0f / 127.0f) : NAN;
+        }
+    } else {
+        const bool missing = c.blob[g] == 0;   // no weights: zeros, as from iq_kernels.cu, whatever this launch made of its scratch and of tokens that are not finite
+#pragma unroll
+        for (int j = 0; j < TP_TOKENS; ++j)
+            if (j < here) {
+                float* const o = c.out + (size_t) c.dst[e0 + j] * c.n_embd + r * TP_ROWS + lane;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) o[32 * i] = missing ? 0.0f : acc[j][i];
+            }
+    }
+}
+
+// the scratch of a launch; `c` gets its pointers when there is a scratch
+size_t tp_experts_layout(const NativeExpertLayout& L, int64_t groups, int64_t entries, char* scratch, TpExperts& c) {
+    const size_t G = (size_t) groups, ff = (size_t) L.n_ff, em = (size_t) L.n_embd, rows = ((size_t) entries / TP_TOKENS + G) * TP_TOKENS;   // every expert rounds up by less than 16
+    size_t at = 0;
+    const auto take = [&](auto*& p, size_t count) {
+        using T = std::remove_reference_t<decltype(*p)>;
+        if (scratch) p = (T*) (scratch + at);
+        at += (count * sizeof(T) + 15) & ~(size_t) 15;
+    };
+    take(c.w_gu, G * 2 * ff * em / 16);
+    take(c.w_down, G * em * ff / 16);
+    take(c.a, rows * em / 16);
+    take(c.h, rows * ff / 16);
+    take(c.ws_gu, G * 2 * ff * (em / TP_BLOCK));
+    take(c.ws_down, G * em * (ff / TP_BLOCK));
+    take(c.as, rows * (em / TP_BLOCK));
+    take(c.hs, rows * (ff / TP_FEATURES));
+    take(c.down, em);
+    take(c.up_max, em / 32);
+    take(c.up, em);
+    take(c.group, G + 1);
+    return at;
+}
+
 }  // namespace
 
 size_t native_dense_two_pass_scratch_bytes(int64_t T, int64_t N, int64_t K) noexcept { return TpDense(T, N, K).bytes; }
@@ -289,6 +571,39 @@ bool native_dense_two_pass(int ggml_type, const void* W, int64_t N, int64_t K, c
     tp_dot_kernel<<<dim3((unsigned) ((T + kTokens - 1) / kTokens), (unsigned) (N / TP_ROWS)), TP_WAVES * 32, 0, s>>>(w, ws, a, as, Y, N, (int) (K / TP_BLOCK), (int) T);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
         std::fprintf(stderr, "native_dense_two_pass: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+
+size_t native_expert_two_pass_scratch_bytes(const NativeExpertLayout& L, int64_t groups, int64_t entries) noexcept {
+    TpExperts c{};
+    return tp_experts_layout(L, groups, entries, nullptr, c);
+}
+
+bool native_expert_two_pass(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                            const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1, void* scratch, size_t scratch_bytes, float* out,
+                            void* stream) {
+    if (L.gu_type != 23 || L.d_type != 23 || L.gu_nib || L.had_block || L.tail_off) return false;
+    if (cap_groups <= 0 || cap_entries <= 0 || L.n_embd <= 0 || L.n_ff <= 0 || L.n_embd % TP_BLOCK || L.n_ff % TP_BLOCK) return false;
+    if (((L.gu_row | L.d_row | L.up_off | L.down_off | (size_t) (uintptr_t) scratch) & 15u) != 0) return false;
+    if (native_expert_two_pass_scratch_bytes(L, cap_groups, cap_entries) > scratch_bytes) return false;
+    TpExperts c{grp_ptr, grp_start, n_groups, ent_dst, ent_tok, (const block_q8_1*) x_q8_1, out};
+    tp_experts_layout(L, cap_groups, cap_entries, (char*) scratch, c);
+    c.n_ff = (int) L.n_ff; c.n_embd = (int) L.n_embd;
+    c.gu_row = L.gu_row; c.d_row = L.d_row; c.up_off = L.up_off; c.down_off = L.down_off;
+    const int64_t nb = L.n_embd / TP_BLOCK, hb = L.n_ff / TP_BLOCK, gu_rows = 2 * L.n_ff / TP_ROWS, d_rows = L.n_embd / TP_ROWS, tokens = cap_entries / TP_TOKENS + cap_groups;
+    const auto blocks = [](int64_t waves) { return (unsigned) ((waves + TP_WAVES - 1) / TP_WAVES); };
+    const cudaStream_t s = (cudaStream_t) stream;
+    tp_groups_kernel<<<1, 32, 0, s>>>(c);
+    tp_expert_columns_kernel<<<(unsigned) nb, TP_BLOCK, 0, s>>>(c);
+    tp_gather_kernel<<<dim3((unsigned) cap_entries, blocks(nb)), TP_WAVES * 32, 0, s>>>(c);
+    tp_expert_weights_kernel<true><<<blocks(cap_groups * gu_rows * nb * 4), TP_WAVES * 32, 0, s>>>(c);
+    tp_expert_weights_kernel<false><<<blocks(cap_groups * d_rows * hb * 4), TP_WAVES * 32, 0, s>>>(c);
+    tp_expert_dot_kernel<true><<<blocks(tokens * gu_rows), TP_WAVES * 32, 0, s>>>(c);
+    tp_expert_dot_kernel<false><<<blocks(tokens * d_rows), TP_WAVES * 32, 0, s>>>(c);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        std::fprintf(stderr, "native_expert_two_pass: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
