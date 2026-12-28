@@ -140,6 +140,10 @@ bool conversation_session_zero_prefix(SessionState& s, const ModelGeometry& g, i
 #include "strata/quant/nvfp4_recipe.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/cpu/expert.hpp"
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#define STRATA_HAVE_GPU_KEEPALIVE   // CUDA
+#include "strata/kernels/gpu_keepalive.hpp"
+#endif
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/cpu/card_node.hpp"
 #include "strata/kernels/cpu/numa_pool.hpp"
@@ -25791,6 +25795,14 @@ int main(int argc, char** argv) {
             });
         }
 #endif
+#if defined(STRATA_HAVE_GPU_KEEPALIVE)
+        // STRATA_GPU_KEEPALIVE=S: the first GPU's clocks stay up for S seconds after the start and after every request (gpu_keepalive.hpp)
+        std::unique_ptr<strata::kernels::GpuKeepalive> keepalive;
+        if (const char* v = ::strata::program::RuntimeConfig::value("STRATA_GPU_KEEPALIVE"); v != nullptr && std::atof(v) > 0) {
+            std::fprintf(stderr, "strata serve: the GPU's clocks are kept up for %g s after each request (STRATA_GPU_KEEPALIVE)\n", std::atof(v));
+            keepalive = std::make_unique<strata::kernels::GpuKeepalive>(std::atof(v));   // says so when it cannot
+        }
+#endif
 #if defined(STRATA_GPU_METAL) && defined(STRATA_Q4_LITE)
         auto next_line = [&](std::string& out, bool allow_idle_spill = true) -> bool {
 #else
@@ -31767,8 +31779,16 @@ int main(int argc, char** argv) {
                         std::fflush(stderr);
                     }
                 }
-            } else if (!next_line(line)) {
-                break;
+            } else {
+#if defined(STRATA_HAVE_GPU_KEEPALIVE)
+                if (keepalive) keepalive->idle();   // here, not in next_line: a request in progress reads lines too
+#endif
+                const bool got = next_line(line);
+#if defined(STRATA_HAVE_GPU_KEEPALIVE)
+                // every command stops the bursts, the end of the input too; only a request opens a new window
+                if (keepalive) keepalive->busy(got && (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0 || line.rfind("RESTORE", 0) == 0));
+#endif
+                if (!got) break;
             }
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
             // request's prompt and first token as a GEN 1, then continues it in that slot

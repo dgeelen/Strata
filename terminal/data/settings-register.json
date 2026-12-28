@@ -22392,6 +22392,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GPU_KEEPALIVE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 23072,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "serve",
+   "note": "opt-in, CUDA only: seconds after the start and after each request for which the first GPU's clocks are kept up: one thread of one kernel occupies it for 90 ms of every 500. A card with nothing to run lowers its clocks within about 2 s and takes some 0.3 s of work to raise them again, which every message of a chat pays at its start. Costs power while it lasts (GTX 1660 Ti: about 41 W instead of 18). Unset or 0: off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GPU_TRACE",
    "backends": [
     "metal"
@@ -67647,7 +67675,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13881,
+     "line": 13885,
      "backend": "cuda-hip",
      "fn": "value"
     }

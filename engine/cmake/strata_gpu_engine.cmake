@@ -95,6 +95,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/fused_gr.cu
                           $<$<BOOL:${STRATA_ENABLE_CUDA}>:src/kernels/cuda/fused_gr_iq4xs.cu>
                           $<$<BOOL:${STRATA_ENABLE_CUDA}>:src/kernels/cuda/two_pass.cu>
+                          $<$<BOOL:${STRATA_ENABLE_CUDA}>:src/kernels/cuda/gpu_keepalive.cu>
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
@@ -1137,6 +1138,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       add_test(NAME gemm_two_pass_parity COMMAND gemm_two_pass_parity)
       add_test(NAME gemm_two_pass_off COMMAND gemm_two_pass_parity --off)
       set_tests_properties(gemm_two_pass_parity gemm_two_pass_off PROPERTIES SKIP_RETURN_CODE 77)
+      # STRATA_GPU_KEEPALIVE: the GPU occupied for a share of an idle time, and freed at once when work comes (GPU, no model; 77 without a device)
+      add_executable(gpu_keepalive_test src/kernels/gpu_keepalive_test.cpp)
+      target_link_libraries(gpu_keepalive_test PRIVATE strata_kernels strata_kernels_cpu)   # the latter names threads on Windows
+      add_test(NAME gpu_keepalive_test COMMAND gpu_keepalive_test)
+      set_tests_properties(gpu_keepalive_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
       # Gemm::bf16_i8 (STRATA_ROUTER_I8's product): the bits of native_i8 on a Q8_0 copy, and the calls it declines (GPU, synthetic, no model; 77 without a device)
       add_executable(gemm_router_i8_parity src/prefill/gemm_router_i8_parity.cpp)
       target_link_libraries(gemm_router_i8_parity PRIVATE strata_prefill )
