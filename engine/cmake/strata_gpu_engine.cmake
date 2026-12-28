@@ -102,6 +102,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/dequant_bf16.cu
                           src/kernels/cuda/qsa_select.cu
                           src/kernels/cuda/qsa_pattn.cu
+                          $<$<BOOL:${STRATA_ENABLE_CUDA}>:src/kernels/cuda/qsa_walk_attn.cu>
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/tree_verify_kernels.cu
                           src/kernels/cuda/dflash2.cu
@@ -181,6 +182,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(qsa_pattn_parity PRIVATE strata_kernels CUDA::cudart)
     add_test(NAME qsa_pattn_parity COMMAND qsa_pattn_parity)
     set_tests_properties(qsa_pattn_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+  # STRATA_ATTN_WALK's kernel against FP64 on the CPU (GPU, synthetic, no model).
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+    add_executable(qsa_walk_attn_parity src/kernels/qsa_walk_attn_parity.cpp)
+    target_include_directories(qsa_walk_attn_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(qsa_walk_attn_parity PRIVATE strata_kernels CUDA::cudart)
+    add_test(NAME qsa_walk_attn_parity COMMAND qsa_walk_attn_parity)
+    set_tests_properties(qsa_walk_attn_parity PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   # PR #3820: STRATA_SELECT_LONG's multi-CTA top-k and shuffle-free decode scorer against qsa_block_topk and
   # qsa_block_scores, bitwise, on random scores (GPU, synthetic, no model).  The switches force the new kernels on any
