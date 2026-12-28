@@ -14,6 +14,8 @@
 #pragma once
 
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/two_pass.hpp"
+#include "strata/kernels/two_pass_rule.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -56,12 +58,13 @@ struct Group {
 /// Launches the open group's experts [first, n) of one layer: one record (blob pointers, bounds relative to the first row, count) goes up through
 /// `upload(host, bytes)` (true on success) to `rec_dev`; the rows' tokens are `src_dev` from the first row, their places in `dm` the identity
 /// `ids_identity` from there; H as q8_1 lives in the group's own rows of `gu_scratch` (`scratch_bytes_per_row` bytes a row).  `off` / `cnt` are the layer's
-/// first row and row count of every expert id, `order` its experts in launch order.  `x_q8_1`: the layer's tokens as the kernels' activation image.
+/// first row and row count of every expert id, `order` its experts in launch order.  `two_pass` (STRATA_TWO_PASS=2) lets a launch take the kernels of
+/// two_pass.hpp where they are faster and fit `gu_total_bytes`, the size of the layer's whole `gu_scratch`.  `x_q8_1`: the layer's tokens as the kernels' activation image.
 /// False when the record cannot be made (no rows, a scratch too small for them, the upload failed); `rows` / `experts` report the group.
 template <class Upload>
 bool run(const strata::kernels::NativeExpertLayout& L, const Group& g, const int32_t* order, const int32_t* off, const int32_t* cnt, Upload&& upload,
          uint8_t* rec_dev, const int32_t* ids_identity, const int32_t* src_dev, const void* x_q8_1, float* gu_scratch, int64_t gu_row_floats,
-         float* dm, int64_t dm_row_floats, void* stream, int64_t* rows = nullptr, int* experts = nullptr, bool few = false, size_t gu_total_bytes = 0) {
+         float* dm, int64_t dm_row_floats, void* stream, int64_t* rows = nullptr, int* experts = nullptr, bool few = false, size_t gu_total_bytes = 0, bool two_pass = false) {
     const size_t a = g.j0 + (size_t) g.first, b = g.j0 + (size_t) g.n;
     const int ne = (int) (b - a);
     const int64_t r0 = off[(size_t) order[a]];
@@ -69,8 +72,10 @@ bool run(const strata::kernels::NativeExpertLayout& L, const Group& g, const int
     if (rows) *rows = nr;
     if (experts) *experts = ne;
     uint8_t rec_h[kRecBytes] = {};
+    unsigned long long low_bits = 0;
     for (int i = 0; i < ne; ++i) {
         const unsigned long long p = (unsigned long long) (uintptr_t) g.blob[g.first + i];
+        low_bits |= p;
         std::memcpy(rec_h + 8 * (size_t) i, &p, 8);
         const int32_t s = (int32_t) (off[(size_t) order[a + (size_t) i]] - r0);
         std::memcpy(rec_h + kRecStart + 4 * (size_t) i, &s, 4);
@@ -90,6 +95,12 @@ bool run(const strata::kernels::NativeExpertLayout& L, const Group& g, const int
     if (nr <= 0 || strata::kernels::native_expert_i8_scratch_bytes(nr, ne, L.n_ff) > (size_t) nr * (size_t) gu_row_floats * sizeof(float) ||
         !upload((const void*) rec_h, kRecBytes))
         return false;
+    // STRATA_TWO_PASS=2: a launch of enough tokens an expert unpacks its weights and activations first (two_pass.hpp).  It takes the scratch from its start, as
+    // the few-rows route does, and leaves nothing in it that a later launch reads.  Its loads need blobs at 16 bytes, which only the host can still tell
+    if (two_pass && low_bits % 16 == 0 && strata::kernels::two_pass_experts_win(nr, ne) &&
+        strata::kernels::native_expert_two_pass(L, (const unsigned long long*) rec_dev, (const int32_t*) (rec_dev + kRecStart), (const int32_t*) (rec_dev + kRecN),
+                                                ids_identity, src_dev + r0, ne, nr, x_q8_1, (void*) gu_scratch, gu_total_bytes, dm + r0 * dm_row_floats, stream))
+        return true;
     strata::kernels::native_expert_i8(L, (const unsigned long long*) rec_dev, (const int32_t*) (rec_dev + kRecStart), (const int32_t*) (rec_dev + kRecN),
                                       ids_identity, src_dev + r0, ne, nr, x_q8_1, (void*) (gu_scratch + r0 * gu_row_floats), dm + r0 * dm_row_floats, stream);
     return true;

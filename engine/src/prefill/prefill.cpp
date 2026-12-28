@@ -2544,6 +2544,11 @@ static_assert(MMQ_GROUP == strata::prefill::i8grp::kGroupMax, "the int8 expert g
 #if defined(STRATA_PREFILL_MMQ)
 static_assert(strata::prefill::i8grp::kGroupMax == strata::prefill::mmq::kGatherGroupMax, "the int8 expert group and MMQ's gather group have the same size");
 #endif
+// STRATA_TWO_PASS=2, read once
+bool two_pass_experts() {
+    static const bool on = strata::kernels::kTwoPassBuilt && strata::kernels::two_pass_mode(std::getenv("STRATA_TWO_PASS")) >= 2;
+    return on;
+}
 // STRATA_I8_COUNT=1 (diagnostic, off by default, no effect on any result): one stderr line per prompt chunk saying how many of the routed (token, expert)
 // entries of the layers that reached the MMQ group walk ran on native_expert_i8 and how many stayed on the walk's own kernels (MMQ, or the FP16 path).
 bool i8_count_on() {
@@ -9304,6 +9309,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                                 } else
                                     std::fprintf(stderr, "strata: prompt experts on our own int8 dot-product kernels (STRATA_EXPERT_I8=1)\n");
+                                if (two_pass_experts()) std::fprintf(stderr, "strata: expert launches with many tokens an expert run in two passes (STRATA_TWO_PASS=2)\n");
                             }
                             if (m.fr_xq == nullptr || m.fr_xq_rows < T) {
                                 if (m.fr_xq) cudaFree(m.fr_xq);
@@ -10132,7 +10138,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                  // "gemm gate/up" 2,753 ms at 2,047 tokens against MMQ's 1,201 ms; MMQ uploads nothing per group).  Same bytes.
                                                                  [&](const void* h, size_t bytes) { return strata::kernels::native_expert_i8_put_record(m.i8_rec, h, bytes, m.cs); },
                                                                  m.i8_rec, m.ids_identity, m.src_dev, m.fr_xq, m.GU, kFF2, m.Dm, N, m.cs, &i8_nr, &i8_ne,
-                                                                 i8_few, (size_t) rows_local * (size_t) kFF2 * sizeof(float))) {
+                                                                 i8_few, (size_t) rows_local * (size_t) kFF2 * sizeof(float), two_pass_experts())) {
                                     std::fprintf(stderr, "prefill: int8 experts: the group's record could not be made (%lld rows, %d experts)\n", (long long) i8_nr, i8_ne);
                                     std::exit(1);   // (flush cannot return an error: as the gather's own failure path, the engine stops)
                                 }

@@ -110687,6 +110687,12 @@
      "line": 1427,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 2549,
+     "backend": "cuda-hip",
+     "fn": "getenv"
     }
    ],
    "parse": "int",
@@ -110713,7 +110719,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "prefill",
-   "note": "opt-in, CUDA only: large dense projections unpack their weights and activations before the product, which then hardly waits for memory; a rule on tokens and shape picks the calls, the rest keep the kernels of STRATA_DENSE_DP4A=1, which this needs. Activations share a scale per 256 values, with columns evened out, so the output is not bit-identical. [include/strata/kernels/two_pass_rule.hpp]",
+   "note": "opt-in, CUDA only: 1 = large dense projections unpack their weights and activations before the product, which then hardly waits for memory; 2 = launches of experts with many tokens an expert as well. Rules on tokens and shape pick the calls, the rest keep the kernels of STRATA_DENSE_DP4A=1 and STRATA_EXPERT_I8=1, which this needs. Activations share a scale per 256 values, with columns evened out, so the output is not bit-identical. [include/strata/kernels/two_pass_rule.hpp]",
    "retire_after": "",
    "retired_in": ""
   },

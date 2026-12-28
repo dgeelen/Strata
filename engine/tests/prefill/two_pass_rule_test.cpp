@@ -1,4 +1,4 @@
-// two_pass_rule (include/strata/kernels/two_pass_rule.hpp): the switch, and which dense projections take the two passes.  The expectations follow timings
+// two_pass_rule (include/strata/kernels/two_pass_rule.hpp): the switch, and which products take the two passes.  The expectations follow timings
 // on a GTX 1660 Ti, the ratio to the one-pass kernel in the comments.  No GPU, no model.
 #include <cstdio>
 
@@ -14,7 +14,8 @@ int main() {
     CHECK(two_pass_mode("") == 0);
     CHECK(two_pass_mode("0") == 0);
     CHECK(two_pass_mode("1") == 1);
-    CHECK(two_pass_mode("7") == 1);
+    CHECK(two_pass_mode("2") == 2);
+    CHECK(two_pass_mode("7") == 2);
     CHECK(two_pass_mode("-1") == 0);
     CHECK(two_pass_mode("yes") == 0);
     // GDN qkv
@@ -37,6 +38,12 @@ int main() {
     // a single token, no token
     CHECK(!two_pass_dense_wins(1, 256, 8192));
     CHECK(!two_pass_dense_wins(0, 256, 8192));
+    // launches of experts
+    CHECK(!two_pass_experts_win(147 * 16, 16));   // 1.02
+    CHECK(two_pass_experts_win(171 * 16, 16));    // 0.97
+    CHECK(two_pass_experts_win(500, 1));
+    CHECK(!two_pass_experts_win(0, 0));
+    CHECK(!two_pass_experts_win(0, 16));
     if (failed) { std::fprintf(stderr, "%d checks failed\n", failed); return 1; }
     std::puts("two_pass_rule_test: ok");
     return 0;
