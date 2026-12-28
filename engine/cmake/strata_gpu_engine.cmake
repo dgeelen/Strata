@@ -622,6 +622,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
       target_sources(strata_prefill PRIVATE src/prefill/tp2_prefill_q4.cu)
     endif()
+    # STRATA_GDN_BY8: the prompt recurrence in groups of 8 tokens, on any CUDA card
+    target_sources(strata_prefill PRIVATE src/prefill/gdn_by8.cu)
   endif()
   if(STRATA_ENABLE_HIP AND STRATA_HIPBLASLT_AVAILABLE)
     target_compile_definitions(strata_prefill PRIVATE STRATA_HIPBLASLT_AVAILABLE=1)
@@ -1077,6 +1079,22 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(gdn_harness PRIVATE strata_prefill)
     add_test(NAME gdn_harness_smoke COMMAND gdn_harness --T 400 --chunk 160 --cuts 37 --paths auto,keyhead,pipe --ref-heads 0,17)
     set_tests_properties(gdn_harness_smoke PROPERTIES TIMEOUT 300)
+    # STRATA_GDN_BY8's kernels: calls that end inside a group of 8, padded output rows (their padding must stay as it was), the shortest
+    # call, and the stress inputs; then the engine's own choice with the switch on and off
+    add_test(NAME gdn_by8 COMMAND gdn_harness --T 397 --chunk 160 --cuts 77 --paths by8 --must-run --stress --ref-heads 0,17,31)
+    add_test(NAME gdn_by8_padded COMMAND gdn_harness --T 64,71,1031 --chunk 1031 --pad 128 --paths by8 --must-run --ref-heads 0,17,31)
+    add_test(NAME gdn_by8_on COMMAND gdn_harness --T 200 --chunk 200 --paths auto --must-run --ref-heads 0,17)
+    add_test(NAME gdn_by8_short COMMAND gdn_harness --T 63 --chunk 63 --paths auto --must-run --ref-heads 0,17)
+    add_test(NAME gdn_by8_off COMMAND gdn_harness --T 200 --chunk 200 --paths auto --must-run --ref-heads 0,17)
+    set_tests_properties(gdn_by8 gdn_by8_padded gdn_by8_on gdn_by8_short gdn_by8_off PROPERTIES TIMEOUT 300)
+    set_tests_properties(gdn_by8_on PROPERTIES ENVIRONMENT "STRATA_GDN_BY8=1" PASS_REGULAR_EXPRESSION "by8->by8.*OK: 0 failed")
+    set_tests_properties(gdn_by8_short PROPERTIES ENVIRONMENT "STRATA_GDN_BY8=1" PASS_REGULAR_EXPRESSION "pipe->pipe.*OK: 0 failed|keyhead->keyhead.*OK: 0 failed"
+                         FAIL_REGULAR_EXPRESSION "runs in groups of 8")   # nor may the log claim it
+    set_tests_properties(gdn_by8_off PROPERTIES FAIL_REGULAR_EXPRESSION "by8->by8|FAIL")
+    add_executable(gdn_by8_refusal_test src/prefill/gdn_by8_refusal_test.cpp)
+    target_link_libraries(gdn_by8_refusal_test PRIVATE strata_prefill)
+    add_test(NAME gdn_by8_refusals COMMAND gdn_by8_refusal_test)
+    set_tests_properties(gdn_by8_refusals PROPERTIES TIMEOUT 60)
     # the prompt path's BF16 products against cuBLAS's own BF16 GEMM, within fp32 rounding (sm_7x runs them on the
     # FP16 tensor cores; GPU, synthetic, no model; --bench adds timings)
     add_executable(gemm_bf16_parity src/prefill/gemm_bf16_parity.cu)

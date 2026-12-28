@@ -62,6 +62,7 @@ struct FixtureSpec {
     float gate_scale = 1.0f;    // ssm_a x this (0.005: near-zero decay, 3: strong decay)
     bool coherent_keys = false; // every token's k is a head constant plus a small variation (T = (I+A)^-1 large)
     bool alt_beta = false;      // beta alternates 0.02 / 0.98 per token (endpoint regime)
+    bool gate_jumps = false;    // every 5th token forgets everything, the tokens between hardly anything
     bool tiny_k = false;        // every 7th token's k/q channels are ~1e-4 before the L2 norm (eps matters)
 };
 
@@ -106,6 +107,9 @@ inline Fixture make_fixture(const FixtureSpec& sp) {
     if (sp.alt_beta)
         for (int64_t t = 0; t < T; ++t)
             for (int h = 0; h < HV; ++h) f.ab[(size_t) t * 2 * HV + HV + h] = (t & 1) ? 3.9f : -3.9f;
+    if (sp.gate_jumps)
+        for (int64_t t = 0; t < T; ++t)
+            for (int h = 0; h < HV; ++h) f.ab[(size_t) t * 2 * HV + h] = t % 5 == 0 ? 1e7f : -3.0f;
     for (int h = 0; h < HV; ++h) {
         f.dt[h] = (float) (0.5 * r.gauss() - 0.5);
         const double u = r.uni();

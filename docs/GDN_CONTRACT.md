@@ -63,18 +63,21 @@ the 6144 columns and leave the pad columns untouched (the harness fills them wit
 
 1. `STRATA_GDN_TC=1` and `T >= 128`: `gdn_rec_tc` (tensor-core scan; sm_80+, >= 48 SMs, ~122 KB smem per block). Not mentioned in the
    2026-10-26 research pack: it landed with PR #3779. FP16 operands, FP32 accumulation: mixed-precision tier.
-2. `STRATA_GDN_CHUNKED=1` (`=2` skips the SM-count test) and `T >= 128`: `gdn_rec_chunked` (FP32, C = 32, scan grid `HK x S/16 = 128`
+2. `STRATA_GDN_BY8=1` and `T >= 64`, calls with output only: `gdn_rec_by8` (`gdn_by8.hpp`; FP32, groups of 8 tokens, scan grid
+   `HV x S/64` blocks of 256 threads, 20 KB smem, any CUDA card). Its scratch is `y16`, which step 5 fills afterwards. Up to 7
+   tokens after the last whole group run on `gdn_rec_cols_pipe_kernel`. Tier 2 below.
+3. `STRATA_GDN_CHUNKED=1` (`=2` skips the SM-count test) and `T >= 128`: `gdn_rec_chunked` (FP32, C = 32, scan grid `HK x S/16 = 128`
    blocks of 384 threads, 93.7 KB smem; sm_80+).
-3. else `gdn_rec_kh_kernel` when `gdn_keyhead_ok()` (sm_80+, all 64 blocks resident), otherwise `gdn_rec_cols_pipe_kernel`
+4. else `gdn_rec_kh_kernel` when `gdn_keyhead_ok()` (sm_80+, all 64 blocks resident), otherwise `gdn_rec_cols_pipe_kernel`
    (`STRATA_GDN_PIPELINE=0`: `gdn_rec_cols_kernel`).
-4. `gdn_out_norm_kernel` after any of them (it is the part that writes `y16`).
+5. `gdn_out_norm_kernel` after any of them (it is the part that writes `y16`).
 `STRATA_GDN_REC_WARP` and `STRATA_GDN_CHUNK` exist only in `STRATA_EXPERIMENTAL_SM60` builds and act only on a cc 7.0 device at run
 time (`gdn_chunk_available()`): they do nothing on sm_60, sm_86 or sm_120.
 
 ## Numerical tiers (gdn-research 06)
 
 1. exact: output and state bitwise equal to the incumbent (`kh` and `pipe` are the same bits by construction).
-2. reordered FP32 (chunked): same recurrence, other summation order. Verdict in the harness: FP64-oracle error not above
+2. reordered FP32 (chunked, by8): same recurrence, other summation order. Verdict in the harness: FP64-oracle error not above
    `max(floor, 3 x the incumbent's own error)` with floors 2e-3 (normalized max of the FP16 output) and 1e-4 (state); finite; the
    conv history exact.
 3. mixed precision (tc): same checks, plus the stress fixtures (`--stress`).

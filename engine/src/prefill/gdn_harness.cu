@@ -73,6 +73,7 @@ struct Args {
     std::string json;
     std::string label;
     bool stress = false;                      // run the stress fixtures (parity only)
+    bool must_run = false;                    // a listed path that cannot run is a failure, not only reported
 };
 
 std::vector<int64_t> parse_list(const char* s) {
@@ -349,6 +350,7 @@ int run_case(const Args& a, const FixtureSpec& spec, const char* fname, const cu
         const char* name = sp::gdn_path_name(p);
         if (!r.eligible) {
             std::printf("%-8s %-6s %s\n", name, "NO", r.reason.c_str());
+            if (a.must_run) ++fails;
             json_line(a, "case", fname, T, r, nullptr, nullptr, false, 0, 0, "INELIGIBLE", pr);
             continue;
         }
@@ -408,7 +410,7 @@ int main(int argc, char** argv) {
                 size_t e = s.find(',', p);
                 if (e == std::string::npos) e = s.size();
                 const int id = path_from_name(s.substr(p, e - p));
-                if (id < 0) { std::fprintf(stderr, "unknown path %s (auto,keyhead,pipe,cols,chunked,tc,tcs)\n", s.substr(p, e - p).c_str()); return 2; }
+                if (id < 0) { std::fprintf(stderr, "unknown path %s (auto,keyhead,pipe,cols,chunked,tc,tcs,by8)\n", s.substr(p, e - p).c_str()); return 2; }
                 a.paths.push_back(id);
                 p = e + 1;
             }
@@ -426,13 +428,16 @@ int main(int argc, char** argv) {
         else if (k == "--tiles") a.tiles = std::atoi(val());
         else if (k == "--fallback-incumbent") a.fallback_incumbent = true;
         else if (k == "--ld16") a.ld16 = parse_list(val())[0];
+        else if (k == "--pad") a.ld16 = (int64_t) HV * S + parse_list(val())[0];   // the same for a build of any geometry
         else if (k == "--state") a.fx.state = argv[++i];
         else if (k == "--v-scale") a.fx.v_scale = (float) std::atof(val());
         else if (k == "--gate-scale") a.fx.gate_scale = (float) std::atof(val());
         else if (k == "--coherent-keys") a.fx.coherent_keys = true;
         else if (k == "--alt-beta") a.fx.alt_beta = true;
         else if (k == "--tiny-k") a.fx.tiny_k = true;
+        else if (k == "--gate-jumps") a.fx.gate_jumps = true;
         else if (k == "--stress") a.stress = true;
+        else if (k == "--must-run") a.must_run = true;
         else if (k == "--seed") a.fx.seed = (uint64_t) std::atoll(val());
         else if (k == "--json") a.json = val();
         else if (k == "--label") a.label = val();
@@ -453,7 +458,7 @@ int main(int argc, char** argv) {
     cudaRuntimeGetVersion(&rt);
     std::printf("gdn_harness sha=%s device=%s sms=%d cc=%d.%d driver=%d runtime=%d smem_optin=%zu\n", GDN_HARNESS_SHA, pr.name,
                 pr.multiProcessorCount, pr.major, pr.minor, drv, rt, (size_t) pr.sharedMemPerBlockOptin);
-    for (const char* e : {"STRATA_GDN_CHUNKED", "STRATA_GDN_TC", "STRATA_GDN_KEYHEAD", "STRATA_GDN_PIPELINE", "STRATA_GDN_REC_WARP",
+    for (const char* e : {"STRATA_GDN_BY8", "STRATA_GDN_CHUNKED", "STRATA_GDN_TC", "STRATA_GDN_KEYHEAD", "STRATA_GDN_PIPELINE", "STRATA_GDN_REC_WARP",
                           "STRATA_GDN_CONVL2", "STRATA_GDN_CONV_SERIAL", "STRATA_GDN_REC_HEADS", "STRATA_PF_PAD"})
         if (const char* v = std::getenv(e)) std::printf("env %s=%s\n", e, v);
     int fails = 0;
@@ -462,15 +467,16 @@ int main(int argc, char** argv) {
         s.T = T;
         fails += run_case(a, s, "default", pr);
         if (a.stress) {
-            struct { const char* n; const char* st; float v, g; bool coh, alt, tiny; } cases[] = {
+            struct { const char* n; const char* st; float v, g; bool coh, alt, tiny, jump = false; } cases[] = {
                 {"state-zero", "zero", 1, 1, false, false, false}, {"state-big", "big", 1, 1, false, false, false},
                 {"state-small", "small", 1, 1, false, false, false}, {"v-x50", "random", 50, 1, false, false, false},
                 {"slow-gates", "random", 1, 0.005f, false, false, false}, {"fast-gates", "random", 1, 3, false, false, false},
                 {"coherent-keys", "random", 1, 1, true, false, false}, {"beta-endpoints", "random", 1, 1, false, true, false},
-                {"tiny-keys", "random", 1, 1, false, false, true}};
+                {"tiny-keys", "random", 1, 1, false, false, true},
+                {"gate-jumps", "random", 1, 1, false, false, false, true}};
             for (auto& c : cases) {
                 FixtureSpec t = a.fx;
-                t.T = T; t.state = c.st; t.v_scale = c.v; t.gate_scale = c.g; t.coherent_keys = c.coh; t.alt_beta = c.alt; t.tiny_k = c.tiny;
+                t.T = T; t.state = c.st; t.v_scale = c.v; t.gate_scale = c.g; t.coherent_keys = c.coh; t.alt_beta = c.alt; t.tiny_k = c.tiny; t.gate_jumps = c.jump;
                 fails += run_case(a, t, c.n, pr);
             }
         }

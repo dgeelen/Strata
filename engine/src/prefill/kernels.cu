@@ -4,6 +4,7 @@
 // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/qsa_query_rows.hpp"
+#include "strata/prefill/gdn_by8.hpp"
 #include "strata/prefill/gdn_chunk.hpp"
 #include "strata/prefill/gdn_probe.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -7147,7 +7148,8 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
     check("gdn_conv");
 }
 // The recurrence dispatch, shared by the two entry points below so the state-only form cannot drift from the full
-// one.  `with_out` false runs exactly the same kernels minus the output normalization (the CUDA-only KVA path).
+// one.  `with_out` false runs the same kernels minus the output normalization (the CUDA-only KVA path), except under STRATA_GDN_BY8=1, which needs
+// y16 as scratch: there the state-only form keeps the kernels for one token at a time, and its state differs in the last bits.
 static void gdn_recurrence_impl(int variant, float* state, const float* h, const float* gate, const float* beta,
                                 const float* z, const float* gamma, float eps, float* y, uint16_t* y16, int64_t T,
                                 void* stream, int64_t ld16, bool with_out) {
@@ -7263,6 +7265,22 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
         // chunks of kGdnTcMin+ tokens: within 1e-4 of the kernels below (gdn_rec_parity), 3.75x gdn_rec_kh_kernel on a
         // CMP 170HX; a shorter chunk, a card it does not fit or a failed scratch allocation takes the kernels below
         static const bool tc = [] { const char* v = std::getenv("STRATA_GDN_TC"); return v != nullptr && std::atoi(v) != 0; }();
+        // STRATA_GDN_BY8=1 (opt-in): groups of 8 tokens (gdn_by8.hpp) for calls of kGdnBy8Min tokens or more; the tokens after the last whole group, up
+        // to 7, go one by one
+        static const bool by8 = [] {
+            const char* v = std::getenv("STRATA_GDN_BY8");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        const auto run_by8 = [&] {
+            const int64_t whole = T - T % kGdnBy8Tokens;
+            if (T < kGdnBy8Min || !with_out || !gdn_rec_by8(state, h, gate, beta, y, y16, ld16, whole, stream)) return false;
+            if (T > whole)
+                gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(state, h + whole * C, gate + whole * HV, beta + whole * HV,
+                                                                                            y + whole * HV * S, T - whole);
+            static const bool said = std::fprintf(stderr, "strata: the prompt's Gated DeltaNet recurrence runs in groups of 8 tokens (STRATA_GDN_BY8=1)\n") > 0;
+            (void) said;
+            return true;
+        };
         // A test's probe (gdn_probe.hpp) reads back the path that ran and may force one; without a probe this is the
         // dispatch it was.  A forced path that cannot run launches nothing (selected = none, reason says why).
         GdnProbe* pr = gdn_probe_get();
@@ -7298,6 +7316,9 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
             } else if (force == kGdnCols) {
                 gdn_rec_cols_kernel<<<HV * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
                 sel = kGdnCols;
+            } else if (force == kGdnBy8) {
+                if (run_by8()) sel = kGdnBy8;
+                else why = "under 64 tokens, state only, or a buffer not aligned to 16 bytes";
             } else why = "unknown path";
         } else {
             if (tc && T >= kGdnTcMin) {
@@ -7317,6 +7338,10 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                     e = gdn_rec_tc(state, h, gate, beta, y, T, cs, true, tc_np, tcnp, tcl);
                     if (e == cudaSuccess) { sel = kGdnTcSplit; why = ""; normed = tcnp != nullptr; }
                 }
+            }
+            if (sel == kGdnNone && by8 && run_by8()) {
+                sel = kGdnBy8;
+                if (wanted == kGdnAuto) wanted = sel;
             }
             if (sel == kGdnNone && chunked && T >= kGdnChunkedMin) {
                 if (wanted == kGdnAuto) wanted = kGdnChunked;
@@ -7372,7 +7397,7 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
     gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16, true);
 }
-/// KVA: the same recurrence, bit for bit, without the output normalisation (its readers - the output projection
+/// KVA: the same recurrence, bit for bit (but for STRATA_GDN_BY8=1, see gdn_recurrence_impl), without the output normalisation (its readers - the output projection
 /// and the gated residual write - have no consumer when only the state advances).  `y` is still the scratch the
 #if !defined(__HIPCC__)
 namespace {
