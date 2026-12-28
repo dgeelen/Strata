@@ -17356,6 +17356,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_BY8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 7231,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/GDN_CONTRACT.md:66"
+   ],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "opt-in, CUDA only: the prompt recurrence of the Gated DeltaNet layers in groups of 8 tokens, for calls of 64 tokens or more: the state is read and written once a group instead of once a token. STRATA_GDN_TC goes first where it runs. FP32, another order of summation, so the output is not bit-identical. [include/strata/prefill/gdn_by8.hpp]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_CHUNK",
    "backends": [
     "cuda",

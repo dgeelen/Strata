@@ -171,7 +171,8 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
                                uint16_t* y16, int64_t T, void* stream, int64_t ld16 = 0, bool* out_bf16 = nullptr,
                                int64_t qkv_ld = 0, int64_t z_ld = 0, bool qkv_bf16 = false, bool z_bf16 = false);
-/// KVA (CUDA/HIP only): the same recurrence kernels as gdn_recurrence, bit for bit, without the output
+/// KVA (CUDA/HIP only): the same recurrence kernels as gdn_recurrence, bit for bit (STRATA_GDN_BY8=1 apart, which only
+/// gdn_recurrence takes: then the last bits differ), without the output
 /// normalization: state, h, gate, beta and the scratch `y` only.  The output projection and the gated residual
 /// write have no consumer when only the state advances, and their input (z, the gate projection) is not needed
 /// either.  Declared here for the CUDA build; the SYCL tree keeps its own recurrence and does not reference it.
