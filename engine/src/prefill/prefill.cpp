@@ -5346,6 +5346,18 @@ inline bool hc_inject4_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* 
     return false;
 #endif
 }
+// STRATA_ROUTER_I8=1 (CUDA): the scores that pick each token's experts come from int8 products.  Without a BF16 or FP16 matrix unit (GTX 16xx) the
+// BF16 product runs in FP32, the slowest arithmetic such a card has.  Rounded scores can pick another expert where two are about equal.
+bool router_i8_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_ROUTER_I8"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+void router_i8_say(bool ran, int64_t T) {   // once for each outcome
+    static std::atomic<bool> said_ran{false}, said_declined{false};
+    if (ran && !said_ran.exchange(true)) std::fprintf(stderr, "prefill: the router's products run on the int8 dot-product kernels (STRATA_ROUTER_I8=1)\n");
+    if (!ran && T >= Gemm::kBf16I8MinTokens && !said_declined.exchange(true))
+        std::fprintf(stderr, "prefill: STRATA_ROUTER_I8=1: a call of %lld tokens could not run on the int8 kernels and took the BF16 product\n", (long long) T);
+}
 // STRATA_HC_DP4A=1: the hyper-connection read takes the int8 route only with STRATA_HC_Q8's copies to read, without
 // STRATA_PREFILL_BF16X2's low-order second operand (which asks for more precision than int8 activations keep), and without the
 // padded down kernels (STRATA_PF_HCDOWN, STRATA_HCD_EXACT): those read BF16 rows and would take the down projection instead.
@@ -8473,7 +8485,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (rsh_cat_done) {
                         route(m.Dm, m.ids, m.w, T, m.g->n_expert, m.cs, rsh_ld);
                     } else {
-                        if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
+                        // STRATA_ROUTER_I8=1: the router's product on the int8 kernels (Gemm::bf16_i8); calls those decline take the BF16 one
+                        const bool i8 = router_i8_on() && !m.mixed_bf_lo && wr->kind == core::WeightKind::Bf16InF32 && wr->data && !wr->q8_scale && !wr->hc_q8 &&
+                                        m.gemm.bf16_i8(m.mixed_bf, (const uint16_t*) wr->data, m.logits, T, wr->ne1, wr->ne0);
+                        if (router_i8_on()) router_i8_say(i8, T);
+                        if (!i8 && !bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, pass, l, strata::kernels::LoopTarget::kMoeGate, (int) T, m.cs);
 #endif

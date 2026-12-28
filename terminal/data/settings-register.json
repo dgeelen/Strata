@@ -9202,7 +9202,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1419,
+     "line": 1420,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17409,7 +17409,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1385,
+     "line": 1404,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -101417,6 +101417,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ROUTER_I8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 5267,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "opt-in, CUDA only: the prompt's router products (which experts a token goes to) on the int8 dot-product kernels, for chunks of 96 tokens or more; the weight is quantized to Q8_0 in the scratch for each call. Not bit-identical: rounded scores can pick another expert where two are about equal. For cards that run the BF16 product in FP32 (GTX 16xx).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ROUTER_WIDE",
    "backends": [
     "cuda-hip"
@@ -115315,7 +115343,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1427,
+     "line": 1428,
      "backend": "cuda-hip",
      "fn": "getenv"
     },

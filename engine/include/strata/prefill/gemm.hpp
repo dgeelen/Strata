@@ -118,6 +118,12 @@ public:
     bool native_i8(const uint16_t* X, bool x_bf16, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                    int64_t ldx = 0);
 
+    /// Y (rows of N, overwritten) = X W^T with W BF16, on native_i8's kernels: W is quantized to Q8_0 at the end of the scratch for this call only, which costs
+    /// no memory and microseconds.  Not the bits of bf16(): Q8_0 rounds W to 8 bits per 32 values.  False, with nothing launched, below kBf16I8MinTokens tokens,
+    /// when native_i8 does not cover the shape, or when the scratch cannot hold the copy beside a token.
+    bool bf16_i8(const uint16_t* X_bf16, const uint16_t* W_bf16, float* Y, int64_t T, int64_t N, int64_t K);
+    static constexpr int64_t kBf16I8MinTokens = 96;   // shorter calls take so little time that rounding their weight buys nothing worth having
+
     /// A hyper-connection read's up projection and mix in one (hc_up_mix_two_pass, two_pass.hpp), for calls whose product native_i8 would run in two passes: the
     /// same bits as native_i8 and gr_mix_r.  False, with nothing launched, for the others.
     bool hc_up_mix(int ggml_type, const void* W_blocks, const uint16_t* X_bf16, const float* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed_bf16,
