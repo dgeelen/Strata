@@ -119,6 +119,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_pattn.hpp"
+#include "strata/kernels/qsa_walk_attn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/core/shared_idx_pool_contract.hpp"
@@ -1428,6 +1429,23 @@ inline bool cvec_fuse() {
     static const bool v = [] { const char* e = std::getenv("STRATA_CVEC_FUSE"); return e && e[0] == '1'; }();
     return v;
 }
+// STRATA_ATTN_WALK (qsa_walk_attn.hpp): a prompt chunk's attention in one launch, in the place of the decode kernels' batches.
+// False: they run.  Says at the first such chunk which of the two it was; where the tensor-core kernels take the prompt
+// (no STRATA_PROMPT_ATTN_OLD=1) nothing gets here.
+bool walk_attn(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+               const strata::kernels::QsaShapes& s, float* attn, int64_t n_q, void* stream) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    return false;
+#else
+    if (!strata::kernels::qsa_walk_attn_on() || n_q < strata::kernels::kWalkAttnMin) return false;
+    const bool took = strata::kernels::qsa_walk_attn_batch(q, pools, ids, steps, cap, s, attn, n_q, stream);
+    static const bool said = std::fprintf(stderr, took ? "strata: prompt attention walks each position's cells in one block (STRATA_ATTN_WALK=1)\n"
+                                                       : "strata: STRATA_ATTN_WALK=1 has no kernel for this cache format or model shape; the usual attention runs\n") > 0;
+    (void) said;
+    return took;
+#endif
+}
+
 // S23 (opt-in STRATA_PF_PAD=1 with STRATA_PF_GEMM=1): the FP16 activations of the two K 6144 projections (ssm_out's
 // y_h, attn_output's attn_h) with row stride 6144 + 64, so the GEMM's rows do not camp on the memory channels (the
 // 4 KB-multiple stride; Gemm::native pads the weight the same way).  Same bits.
@@ -8375,7 +8393,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
 #endif
-                        if (!pattn_done) {
+                        if (!pattn_done && !walk_attn(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs)) {
 #if defined(STRATA_USE_HIP) && defined(STRATA_Q4_LITE)
                             if (qsa_fuse_gate() && strata::kernels::qsa_prompt_attn_q4_f16_batch(
                                     m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs,
@@ -13203,7 +13221,8 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                         gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
                                 strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, steps_s_dev, m.cap, s,
                                                                              m.Qf, m.attn_h, ld_a > 0 ? ld_a : ZV, sl.n, cs);
-                        if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, steps_s_dev, m.cap, s, m.attn, sl.n, cs))) {
+                        if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, steps_s_dev, m.cap, s, m.attn, sl.n, cs)) &&
+                            !walk_attn(m.q, pools, m.sel_ids, steps_s_dev, m.cap, s, m.attn, sl.n, cs)) {
                             for (int64_t t0 = 0; t0 < sl.n; t0 += m.attn_batch) {
                                 const int64_t nb = std::min(m.attn_batch, sl.n - t0);
                                 strata::kernels::qsa_decode_attn_batch(m.q + t0 * kQW, pools, m.sel_ids + t0 * m.cap,
@@ -14754,7 +14773,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                     strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                  m.Qf, m.attn_h, ZV, T, cs, &qsa_o_bf16);
                             if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                                                m.attn, T, cs)))
+                                                                                                m.attn, T, cs)) &&
+                                !walk_attn(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, cs))
                                 for (int64_t q0 = 0; q0 < T; q0 += m.attn_batch) {
                                     const int64_t nb = std::min(m.attn_batch, T - q0);
                                     strata::kernels::qsa_decode_attn_batch(m.q + q0 * kQW, pools, m.sel_ids + q0 * m.cap,

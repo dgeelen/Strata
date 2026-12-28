@@ -3316,6 +3316,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ATTN_WALK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_walk_attn.cu",
+     "line": 205,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1373"
+   ],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "opt-in, CUDA only, int8 K/V and 8 query heads a KV head: prompt attention for chunks of 64 tokens or more in one launch, a block a position and KV head that walks all its cells, in the place of the decode kernels. The query is rounded to int8 with a scale per head and 64 dimensions, so the output is not bit-identical. [include/strata/kernels/qsa_walk_attn.hpp]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_AUTO_NOBORROW",
    "backends": [
     "cuda"
@@ -26352,7 +26382,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 1368,
+     "line": 1369,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -115291,7 +115321,7 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2549,
+     "line": 2567,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
