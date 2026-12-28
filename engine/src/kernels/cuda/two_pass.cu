@@ -47,6 +47,22 @@ __device__ __forceinline__ float tp_value(const uint32_t (&w)[4], int j) {
     return BF16 ? __uint_as_float(h << 16) : __half2float(__ushort_as_half((unsigned short) h));
 }
 
+// v in BF16, rounded to nearest even; a NaN stays one, which the rounding add would turn into an infinity or -0
+__device__ __forceinline__ uint16_t tp_bf16(float v) {
+    const uint32_t u = __float_as_uint(v);
+    return (uint16_t) ((u & 0x7fffffffu) > 0x7f800000u ? (u >> 16) | 64u : (u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+// 1 / (1 + e^-v), the same bits as written out like that, but without the branch per value that a division compiles to.  The branch is for denominators near 0 and
+// for quotients that are denormal; this denominator is 1 or more, and where the quotient is denormal, under v = -87.3, the result is 0.
+__device__ __forceinline__ float tp_sigmoid(float v) {
+    const float d = 1.0f + __expf(-v);
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(d));
+    r = fmaf(r, fmaf(-d, r, 1.0f), r);   // one Newton step, which rounds correctly from here
+    return d > 8.5e37f ? 0.0f : r;       // a NaN is not greater, and stays
+}
+
 // up[0..K) = the square root of every column's largest |x|, up[K..2K) = 1 / it; a block a CUDA block.  Columns are evened out within their block of 256, which
 // is all that shares a scale, and by at most a factor of 32, so that an empty column's weights do not drown the others'.  From 512 tokens on every fourth is
 // looked at: a larger value elsewhere only makes the scale of its own block coarser.  Infinities and NaNs are left out; they spoil their token's
@@ -89,9 +105,10 @@ __global__ void tp_columns_kernel(const uint16_t* __restrict__ x, long long ldx,
 }
 
 // A lane takes 32 values; 8 lanes make a block of 256 and find its largest value together.  A CUDA block: 32 neighbouring rows of one block of values.
+// `branch` 0: 128 neighbouring rows make a tile.  Otherwise a tile is 32 neighbouring rows of each of four branches, which are `branch` rows apart.
 template <int TYPE>
 __global__ void tp_weights_kernel(const uint8_t* __restrict__ W, size_t row_bytes, const float* __restrict__ up, int nb, size_t n_blocks, int4* __restrict__ out,
-                                  float* __restrict__ scale) {
+                                  float* __restrict__ scale, int branch) {
     uint32_t kv[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) kv[i] = TYPE == 23 ? reinterpret_cast<const uint32_t*>(kvalues_iq4nl)[i] : 0u;
@@ -99,7 +116,8 @@ __global__ void tp_weights_kernel(const uint8_t* __restrict__ W, size_t row_byte
     for (size_t i = (size_t) blockIdx.x * 32 + (threadIdx.x >> 3); i < n_blocks; i += (size_t) gridDim.x * 32) {   // i counts (128 rows, block, row)
         const int row = (int) (i % TP_ROWS), b = (int) (i / TP_ROWS % (size_t) nb);
         const size_t group = i / TP_ROWS / (size_t) nb;
-        I8P const bp = (I8P) W + (group * TP_ROWS + row) * row_bytes + (size_t) b * (TYPE == 8 ? 8 * 34 : i8_block_bytes(TYPE));
+        const size_t from = branch ? (size_t) (row >> 5) * branch + group * 32 + (row & 31) : group * TP_ROWS + row;
+        I8P const bp = (I8P) W + from * row_bytes + (size_t) b * (TYPE == 8 ? 8 * 34 : i8_block_bytes(TYPE));
         uint32_t raw[I8NR<TYPE>], packed[I8NW<TYPE>], q[8];
         if constexpr (TYPE == 8) {
             I8P const c = bp + 34 * part;
@@ -237,6 +255,71 @@ __global__ void __launch_bounds__(TP_WAVES * 32, 1) tp_dot_kernel(const int4* __
         }
 }
 
+// The dot loop for 256 inputs, ending in the hyper-connections' mix (gr_mix_r, src/prefill/kernels.cu, whose arithmetic it repeats).  A tile holds the same
+// 32 values of all four branches, so a lane ends up with the four gates of one value and needs no other lane's.
+constexpr int TP_BRANCHES = 4;
+__global__ void __launch_bounds__(TP_WAVES * 32, 1) tp_dot_mix_kernel(const int4* __restrict__ weights, const float* __restrict__ weight_scales,
+                                                                       const int4* __restrict__ activations, const float* __restrict__ activation_scales,
+                                                                       const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w_norm,
+                                                                       float* __restrict__ mixed, uint16_t* __restrict__ mixed_bf16, uint16_t* __restrict__ mixed_fp16,
+                                                                       int n_embd, int T) {
+    const int lane = threadIdx.x & 31, tile = blockIdx.x, d = 32 * tile + lane;
+    const int group = blockIdx.y * TP_WAVES + (threadIdx.x >> 5), t0 = group * TP_TOKENS, n = min(TP_TOKENS, T - t0);
+    if (n <= 0) return;
+    const float* const ws = weight_scales + (size_t) tile * TP_ROWS + lane;
+    const int4* w = weights + (size_t) tile * TP_PIECES * TP_ROWS + lane;
+    const int4* a = activations + (size_t) group * TP_PIECES * TP_TOKENS;
+    const float* const as = activation_scales + (size_t) group * TP_TOKENS;
+    int q[TP_TOKENS][TP_BRANCHES];
+#pragma unroll
+    for (int j = 0; j < TP_TOKENS; ++j)
+#pragma unroll
+        for (int c = 0; c < TP_BRANCHES; ++c) q[j][c] = I8B_MAGIC;
+#pragma unroll 2
+    for (int p = 0; p < TP_PIECES; ++p) {
+        int4 r[TP_BRANCHES];
+#pragma unroll
+        for (int c = 0; c < TP_BRANCHES; ++c) r[c] = w[32 * c];
+#pragma unroll
+        for (int j = 0; j < TP_TOKENS; ++j) {
+            const int4 v = a[j];
+#pragma unroll
+            for (int c = 0; c < TP_BRANCHES; ++c)
+                q[j][c] = ggml_cuda_dp4a(r[c].w, v.w, ggml_cuda_dp4a(r[c].z, v.z, ggml_cuda_dp4a(r[c].y, v.y, ggml_cuda_dp4a(r[c].x, v.x, q[j][c]))));
+        }
+        w += TP_ROWS;
+        a += TP_TOKENS;
+    }
+    // all of the group's state at once: one wait, not one a token
+    float x[TP_TOKENS][TP_BRANCHES], k[TP_BRANCHES], norm[TP_BRANCHES];
+#pragma unroll
+    for (int j = 0; j < TP_TOKENS; ++j) {
+        const float* const state = R + (size_t) (t0 + min(j, n - 1)) * TP_BRANCHES * n_embd + d;   // tokens past the last read that one's
+#pragma unroll
+        for (int c = 0; c < TP_BRANCHES; ++c) x[j][c] = state[c * n_embd];
+    }
+#pragma unroll
+    for (int c = 0; c < TP_BRANCHES; ++c) { k[c] = ws[32 * c]; norm[c] = w_norm[c * n_embd + d]; }
+#pragma unroll
+    for (int j = 0; j < TP_TOKENS; ++j)
+        if (j < n) {
+            const size_t t = t0 + j;
+            const float4 f = *reinterpret_cast<const float4*>(rs + t * TP_BRANCHES);
+            const float row[TP_BRANCHES] = {f.x, f.y, f.z, f.w}, scale = as[j];
+            float s = 0.0f;
+#pragma unroll
+            for (int c = 0; c < TP_BRANCHES; ++c) {
+                const float gate = fmaf(fmaf(__int_as_float(q[j][c]), k[c], -TP_MAGIC * k[c]), scale, 0.0f);
+                s = fmaf(x[j][c] * row[c] * norm[c], tp_sigmoid(gate), s);
+            }
+            s /= (float) TP_BRANCHES;
+            const size_t o = t * n_embd + d;
+            if (mixed) mixed[o] = s;
+            if (mixed_bf16) mixed_bf16[o] = tp_bf16(s);
+            if (mixed_fp16) mixed_fp16[o] = __half_as_ushort(__float2half_rn(s));
+        }
+}
+
 // where the parts of the scratch start
 struct TpDense {
     size_t weights, activations, weight_scales, activation_scales, columns, bytes;
@@ -254,10 +337,10 @@ struct TpDense {
 };
 
 template <int TYPE>
-void tp_weights(const void* W, int64_t N, int64_t K, const float* up, int4* out, float* scale, cudaStream_t s) {
+void tp_weights(const void* W, int64_t N, int64_t K, const float* up, int4* out, float* scale, cudaStream_t s, int branch = 0) {
     const int nb = (int) (K / TP_BLOCK);
     const size_t n_blocks = (size_t) N * nb;
-    tp_weights_kernel<TYPE><<<(unsigned) std::min<size_t>(65535, (n_blocks + 31) / 32), 256, 0, s>>>((const uint8_t*) W, iq_row_bytes(TYPE, K), up, nb, n_blocks, out, scale);
+    tp_weights_kernel<TYPE><<<(unsigned) std::min<size_t>(65535, (n_blocks + 31) / 32), 256, 0, s>>>((const uint8_t*) W, iq_row_bytes(TYPE, K), up, nb, n_blocks, out, scale, branch);
 }
 template <bool BF16>
 void tp_activations(const uint16_t* X, int64_t ldx, int64_t K, int64_t T, float* columns, int4* out, float* scale, cudaStream_t s) {
@@ -571,6 +654,31 @@ bool native_dense_two_pass(int ggml_type, const void* W, int64_t N, int64_t K, c
     tp_dot_kernel<<<dim3((unsigned) ((T + kTokens - 1) / kTokens), (unsigned) (N / TP_ROWS)), TP_WAVES * 32, 0, s>>>(w, ws, a, as, Y, N, (int) (K / TP_BLOCK), (int) T);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
         std::fprintf(stderr, "native_dense_two_pass: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+
+bool hc_up_mix_two_pass(int ggml_type, const void* W, const uint16_t* X_bf16, const float* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed_bf16,
+                        uint16_t* mixed_fp16, int64_t T, int64_t n_embd, void* scratch, size_t scratch_bytes, void* stream) {
+    constexpr int64_t K = TP_BLOCK, kTokens = TP_TOKENS * TP_WAVES;
+    if ((ggml_type != 8 && ggml_type != 13 && ggml_type != 23) || T <= 0 || T > INT32_MAX / 2 || n_embd <= 0 || n_embd % 32 || n_embd / 32 > 65535) return false;
+    if ((((uintptr_t) X_bf16 | (uintptr_t) W | (uintptr_t) rs | (uintptr_t) scratch) & 15u) != 0) return false;
+    const int64_t N = TP_BRANCHES * n_embd;
+    const TpDense at(T, N, K);
+    if (at.bytes > scratch_bytes) return false;
+    const cudaStream_t s = (cudaStream_t) stream;
+    char* const base = (char*) scratch;
+    int4 *const w = (int4*) (base + at.weights), *const a = (int4*) (base + at.activations);
+    float *const ws = (float*) (base + at.weight_scales), *const as = (float*) (base + at.activation_scales), *const columns = (float*) (base + at.columns);
+    tp_activations<true>(X_bf16, K, K, T, columns, a, as, s);
+    if (ggml_type == 8) tp_weights<8>(W, N, K, columns, w, ws, s, (int) n_embd);
+    else if (ggml_type == 13) tp_weights<13>(W, N, K, columns, w, ws, s, (int) n_embd);
+    else tp_weights<23>(W, N, K, columns, w, ws, s, (int) n_embd);
+    tp_dot_mix_kernel<<<dim3((unsigned) (n_embd / 32), (unsigned) ((T + kTokens - 1) / kTokens)), TP_WAVES * 32, 0, s>>>(w, ws, a, as, R, rs, w_norm, mixed, mixed_bf16, mixed_fp16,
+                                                                                                                         (int) n_embd, (int) T);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        std::fprintf(stderr, "hc_up_mix_two_pass: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;

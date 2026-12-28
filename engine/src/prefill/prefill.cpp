@@ -7386,6 +7386,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                            m.grs, (const float*) wn->data, mixed_out, m.mixed_bf, mixed_h_out, T, m.cs, use_r16);
                     }
                 }
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                // where the int8 projection and gr_mix_r would follow each other, and nothing wants the gates themselves; the timer counts it all as the projection
+                if (!upmixed && hc_i8 && !gr_unfused() && !use_r16 && !r16_live && !m.lo16_lo && !m.mixed_bf_lo) {
+                    const bool ct = g_cold.begin();
+                    upmixed = m.gemm.hc_up_mix(wu->hc_type, wu->hc_q8, m.lo16, m.R, m.grs, (const float*) wn->data, mixed_out, m.mixed_bf, m.mixed_h, T, N, HC, LR);
+                    if (ct && upmixed) g_cold.end("hc_up_mix", su, T, wu->ne1, wu->ne0);
+                }
+#endif
                 if (!upmixed && !(hc_i8 ? hc_i8_proj(m.gemm, wu, m.lo16, false, m.gated, T, 0, su, err)
                                         : hc_f16_proj(m.gemm, wu, m.lo16, m.lo16_lo, m.gated, T, D, LR, 0, false) ||
                                           hc_sgemm_proj(m.gemm, wu, m.lo16, m.lo16_lo, m.gated, T, D, LR, 0, false) ||

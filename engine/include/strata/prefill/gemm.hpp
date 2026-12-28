@@ -118,6 +118,11 @@ public:
     bool native_i8(const uint16_t* X, bool x_bf16, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                    int64_t ldx = 0);
 
+    /// A hyper-connection read's up projection and mix in one (hc_up_mix_two_pass, two_pass.hpp), for calls whose product native_i8 would run in two passes: the
+    /// same bits as native_i8 and gr_mix_r.  False, with nothing launched, for the others.
+    bool hc_up_mix(int ggml_type, const void* W_blocks, const uint16_t* X_bf16, const float* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed_bf16,
+                   uint16_t* mixed_fp16, int64_t T, int64_t n_embd, int64_t branches, int64_t K);
+
     /// HIP gfx103x (prompt_f16()): bf16() takes X as the FP16 image the prompt path's kernels write (set_act_f16),
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in
     /// Y's own rows.  Off (default): every call is what it was.  Set by Prefill::init, together with set_act_f16.

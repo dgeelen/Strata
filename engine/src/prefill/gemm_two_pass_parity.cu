@@ -4,7 +4,8 @@
 //     build/gemm_two_pass_parity --off    without it
 //
 // Every call must give the bits of the kernel it should have run on: native_dense_two_pass where the switch is on, the rule (two_pass_rule.hpp) says it is
-// faster, and the operands and the scratch allow it, else native_dense_i8.  The switch is read once, hence a process each.  Exit 77 without a CUDA device.
+// faster, and the operands and the scratch allow it, else native_dense_i8.  Gemm::hc_up_mix runs hc_up_mix_two_pass under the same conditions, and otherwise
+// says no and leaves its outputs alone.  The switch is read once, hence a process each.  Exit 77 without a CUDA device.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/two_pass.hpp"
 #include "strata/prefill/gemm.hpp"
@@ -36,6 +37,45 @@ struct Case {
     bool bf16, two;   // two: runs in two passes with the switch on
     const char* what;
 };
+
+// Gemm::hc_up_mix at Qwen4-35B-A3B's shapes; `runs`: with the switch on
+int check_up_mix(strata::prefill::Gemm& gemm, int64_t T, int64_t branches, int64_t K, bool runs, const char* what, std::mt19937& rng, cudaStream_t s) {
+    const int64_t E = 2048;
+    std::normal_distribution<float> nd;
+    std::vector<uint8_t> w((size_t) (4 * E * K / 32 * 34));
+    for (auto& b : w) b = (uint8_t) rng();
+    for (size_t o = 0; o < w.size(); o += 34) { const uint16_t d = __half_as_ushort(__float2half(1e-3f * (float) (1 + rng() % 7))); std::memcpy(&w[o], &d, 2); }
+    std::vector<uint16_t> x((size_t) (T * K));
+    for (auto& v : x) { const float f = nd(rng); uint32_t u; std::memcpy(&u, &f, 4); v = (uint16_t) (u >> 16); }
+    std::vector<float> r((size_t) (T * 4 * E));
+    for (auto& v : r) v = nd(rng);
+    const size_t out = (size_t) (T * E), need = k::native_dense_two_pass_scratch_bytes(T, 4 * E, 256);
+    void *W = nullptr, *scr = nullptr;
+    uint16_t *X = nullptr, *H[2] = {}, *B[2] = {};
+    float *R = nullptr, *Y[2] = {};
+    ck(cudaMalloc(&W, w.size()), "W"); ck(cudaMalloc((void**) &X, x.size() * 2), "X"); ck(cudaMalloc((void**) &R, r.size() * 4), "R"); ck(cudaMalloc(&scr, need), "scratch");
+    ck(cudaMemcpy(W, w.data(), w.size(), cudaMemcpyHostToDevice), "W copy"); ck(cudaMemcpy(X, x.data(), x.size() * 2, cudaMemcpyHostToDevice), "X copy");
+    ck(cudaMemcpy(R, r.data(), r.size() * 4, cudaMemcpyHostToDevice), "R copy");
+    for (int i = 0; i < 2; ++i) {
+        ck(cudaMalloc((void**) &Y[i], out * 4), "Y"); ck(cudaMalloc((void**) &B[i], out * 2), "B"); ck(cudaMalloc((void**) &H[i], out * 2), "H");
+        ck(cudaMemset(Y[i], 0xff, out * 4), "ones"); ck(cudaMemset(B[i], 0xff, out * 2), "ones"); ck(cudaMemset(H[i], 0xff, out * 2), "ones");
+    }
+    ck(cudaDeviceSynchronize(), "inputs in place");
+    // R stands in for the scales and the norm's weights too: any numbers do
+    const bool ran = gemm.hc_up_mix(8, W, X, R, R, R, Y[0], B[0], H[0], T, E, branches, K);
+    if (runs && !k::hc_up_mix_two_pass(8, W, X, R, R, R, Y[1], B[1], H[1], T, E, scr, need, s)) { std::printf("%s: no reference  FAIL\n", what); return 1; }
+    ck(cudaStreamSynchronize(s), "run");
+    const auto same = [&](const void* a, const void* b, size_t bytes) {
+        std::vector<uint8_t> p(bytes), q(bytes);
+        ck(cudaMemcpy(p.data(), a, bytes, cudaMemcpyDeviceToHost), "back"); ck(cudaMemcpy(q.data(), b, bytes, cudaMemcpyDeviceToHost), "back");
+        return p == q;
+    };
+    const bool ok = ran == runs && same(Y[0], Y[1], out * 4) && same(B[0], B[1], out * 2) && same(H[0], H[1], out * 2);   // not run: both still all ones
+    std::printf("up and mix, %s: %s, want %s  %s\n", what, ran ? "run" : "not run", runs ? "run" : "not run", ok ? "ok" : "FAIL");
+    cudaFree(W); cudaFree(X); cudaFree(R); cudaFree(scr);
+    for (int i = 0; i < 2; ++i) { cudaFree(Y[i]); cudaFree(B[i]); cudaFree(H[i]); }
+    return !ok;
+}
 
 }  // namespace
 
@@ -106,6 +146,13 @@ int main(int argc, char** argv) {
         bad += !ok;
         cudaFree(W); cudaFree(X); cudaFree(Y); cudaFree(scr);
     }
+    bad += check_up_mix(gemm, 768, 4, 256, !off, "the fewest tokens the rule takes", rng, s);
+    bad += check_up_mix(gemm, 767, 4, 256, false, "too few tokens for the rule", rng, s);
+    bad += check_up_mix(gemm, 768, 3, 256, false, "three branches", rng, s);
+    bad += check_up_mix(gemm, 768, 4, 512, false, "512 inputs", rng, s);
+    strata::prefill::Gemm small;
+    if (!small.init(s, 1ll << 20, err)) { std::printf("FAIL: %s\n", err.c_str()); return 1; }
+    bad += check_up_mix(small, 768, 4, 256, false, "a scratch that is too small", rng, s);
     std::printf(bad ? "gemm_two_pass_parity: %d FAILED\n" : "gemm_two_pass_parity: ok\n", bad);
     return bad ? 1 : 0;
 }
