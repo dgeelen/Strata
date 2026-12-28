@@ -94,6 +94,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/kv_q4.cu
                           src/kernels/cuda/fused_gr.cu
                           $<$<BOOL:${STRATA_ENABLE_CUDA}>:src/kernels/cuda/fused_gr_iq4xs.cu>
+                          $<$<BOOL:${STRATA_ENABLE_CUDA}>:src/kernels/cuda/two_pass.cu>
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
@@ -1102,6 +1103,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(gemm_native_i8_parity PRIVATE strata_prefill )
     add_test(NAME gemm_native_i8_parity COMMAND gemm_native_i8_parity)
     set_tests_properties(gemm_native_i8_parity PROPERTIES SKIP_RETURN_CODE 77)
+    # STRATA_TWO_PASS: which kernel Gemm::native_i8 runs, by its bits, with the switch and without (GPU, synthetic, no model; 77 without a device)
+    if(STRATA_ENABLE_CUDA)
+      add_executable(gemm_two_pass_parity src/prefill/gemm_two_pass_parity.cu)
+      target_link_libraries(gemm_two_pass_parity PRIVATE strata_prefill )
+      add_test(NAME gemm_two_pass_parity COMMAND gemm_two_pass_parity)
+      add_test(NAME gemm_two_pass_off COMMAND gemm_two_pass_parity --off)
+      set_tests_properties(gemm_two_pass_parity gemm_two_pass_off PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
     # STRATA_DENSE_DP4A=1 with STRATA_DEQUANT_SIDE: int8 calls between side-dequantized ones, bitwise against the serial form, each on the route
     # it should take (GPU, synthetic, no model; 77 without a device)
     add_executable(gemm_dense_dp4a_side_parity src/prefill/gemm_dense_dp4a_side_parity.cu)
@@ -1224,6 +1233,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(native_dense_i8_layout_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME native_dense_i8_layout_parity COMMAND native_dense_i8_layout_parity)
   set_tests_properties(native_dense_i8_layout_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  if(STRATA_ENABLE_CUDA)
+    # native_dense_two_pass: a dense projection in two passes, against a double product of the dequantized weights (GPU, synthetic, no model)
+    add_executable(native_dense_two_pass_parity src/kernels/native_dense_two_pass_parity.cpp)
+    target_include_directories(native_dense_two_pass_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(native_dense_two_pass_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME native_dense_two_pass_parity COMMAND native_dense_two_pass_parity)
+    set_tests_properties(native_dense_two_pass_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
   # native_dense_i8 at Qwen4-35B-A3B's projection shapes, synthetic weights: time a call and multiply-adds a second (a benchmark, no test).
   # Not in the default build: `cmake --build <dir> --target native_dense_bench`.
   add_executable(native_dense_bench EXCLUDE_FROM_ALL src/kernels/native_dense_bench.cpp)

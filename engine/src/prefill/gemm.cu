@@ -5,6 +5,8 @@
 #endif
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/two_pass.hpp"
+#include "strata/kernels/two_pass_rule.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
@@ -1474,6 +1476,15 @@ bool dense_dp4a_on() {
     }();
     return on;
 }
+// STRATA_TWO_PASS (opt-in, two_pass_rule.hpp), read once: the products that native_dense_i8 would run go through the two passes where those are faster.
+int two_pass() {
+    static const int mode = [] {
+        const int v = strata::kernels::two_pass_mode(std::getenv("STRATA_TWO_PASS"));
+        if (v >= 1) std::fprintf(stderr, "prefill gemm: large quantized dense projections run in two passes (STRATA_TWO_PASS=%d)\n", v);
+        return v;
+    }();
+    return mode;
+}
 // Tokens per native_dense_i8 call that fit `cap` bytes of scratch (0: not one).  A token costs its K / 32 int8 blocks (36 bytes)
 // and a row index; the 1024 covers the call's fixed tables and roundings, and the loop checks the exact size.
 int64_t dense_i8_rows(int64_t T, int64_t K, size_t cap) {
@@ -2497,7 +2508,13 @@ bool Gemm::native_i8(const uint16_t* X, bool x_bf16, int ggml_type, const void* 
     if (!strata::kernels::native_dense_i8_supported(ggml_type, N, K)) return false;
     if (T <= 0) return true;
     const int64_t lx = ldx > 0 ? ldx : K;
-    const int64_t rows = dense_i8_rows(T, K, (size_t) scratch_elems_ * sizeof(uint16_t));
+    const size_t scratch_bytes = (size_t) scratch_elems_ * sizeof(uint16_t);
+    if (two_pass() >= 1 && strata::kernels::two_pass_dense_wins(T, N, K) &&
+        strata::kernels::native_dense_two_pass(ggml_type, W_blocks, N, K, X, lx, Y, T, scratch_, scratch_bytes, stream_, x_bf16)) {
+        if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);   // as below
+        return true;
+    }
+    const int64_t rows = dense_i8_rows(T, K, scratch_bytes);
     if (rows <= 0) return false;
     for (int64_t t0 = 0; t0 < T; t0 += rows) {
         const int64_t n = std::min(rows, T - t0);
