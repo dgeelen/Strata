@@ -92,7 +92,7 @@ public:
     /// the card's shared memory runs through llama.cpp's int8 MMQ instead (opt-in: STRATA_DENSE_MMQ=1).
     /// On a CUDA build a beta = 0 product with rows of N whose type and shape native_dense_i8_supported() covers runs on
     /// the int8 dp4a kernels instead, X quantized to int8 per 32 values, in token slices that fit the scratch
-    /// (opt-in: STRATA_DENSE_DP4A=1).
+    /// (opt-in: STRATA_DENSE_DP4A=1); large ones in two passes with STRATA_TWO_PASS, see native_i8.
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0, const uint16_t* X_bf16 = nullptr);
     bool bf16_cat2(const uint16_t* X, const uint16_t* W1, const uint16_t* W2, float* Y,
@@ -113,7 +113,8 @@ public:
     /// Y (rows of N, overwritten) = X W^T on the int8 dp4a kernels, whatever STRATA_DENSE_DP4A says: W native GGUF blocks of
     /// `ggml_type`, X FP16 or (x_bf16) BF16 rows of stride `ldx` (0 = K), quantized to int8 per 32 values, in token slices that fit
     /// the scratch.  False, with nothing launched, when native_dense_i8_supported() does not cover the type and shape or the
-    /// scratch holds not one token.  CUDA builds; elsewhere always false.
+    /// scratch holds not one token.  With STRATA_TWO_PASS (two_pass_rule.hpp) large products go through native_dense_two_pass instead: int8 per
+    /// 256 values, all tokens in one call.  CUDA builds; elsewhere always false.
     bool native_i8(const uint16_t* X, bool x_bf16, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                    int64_t ldx = 0);
 
