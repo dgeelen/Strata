@@ -113,8 +113,8 @@ public:
     /// Y (rows of N, overwritten) = X W^T on the int8 dp4a kernels, whatever STRATA_DENSE_DP4A says: W native GGUF blocks of
     /// `ggml_type`, X FP16 or (x_bf16) BF16 rows of stride `ldx` (0 = K), quantized to int8 per 32 values, in token slices that fit
     /// the scratch.  False, with nothing launched, when native_dense_i8_supported() does not cover the type and shape or the
-    /// scratch holds not one token.  With STRATA_TWO_PASS (two_pass_rule.hpp) large products go through native_dense_two_pass instead: int8 per
-    /// 256 values, all tokens in one call.  CUDA builds; elsewhere always false.
+    /// scratch holds not one token.  With STRATA_TWO_PASS (two_pass_rule.hpp) large products go through native_dense_two_pass instead: one int8
+    /// scale a token, all tokens in one call.  CUDA builds; elsewhere always false.
     bool native_i8(const uint16_t* X, bool x_bf16, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                    int64_t ldx = 0);
 

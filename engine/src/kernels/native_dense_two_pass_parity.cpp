@@ -1,11 +1,12 @@
 // src/kernels/native_dense_two_pass_parity.cpp - native_dense_two_pass (two_pass.hpp) against a double-precision product of the same weights dequantized to
 // FP16 (dequant_f16) and the same activations.  GPU, synthetic, no model.  77 without a device.
 //
-// Weights and activations carry one scale per 256 values, so the two agree to a relative RMS of about 1e-2 on random numbers (checked below 1.3e-2).  Every
-// run also starts from a scratch full of NaN patterns, gets exactly the scratch it asked for, and must leave the bytes after it and the rows
+// A row of weights and a token's activations carry one scale each, so the two agree to a relative RMS of 1e-2 to 2e-2 on random numbers, more for longer rows
+// (checked below kLimit).  Every run also starts from a scratch full of NaN patterns, gets exactly the scratch it asked for, and must leave the bytes after it and the rows
 // after the last token alone; a second run gives the same bits.
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/two_pass.hpp"
+#include "strata/kernels/two_pass_rule.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -26,6 +27,7 @@ namespace k = strata::kernels;
 namespace {
 
 int g_fail = 0;
+constexpr double kLimit = 2.2e-2;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -156,9 +158,9 @@ void check(const Case& c, double limit, const char* what, cudaStream_t s) {
     g_fail += !ok;
 }
 
-// every code, and so every product, at its largest: a sum over 256 values that outgrew the float trick's 22 bits would show here
-void check_largest(cudaStream_t s) {
-    const int64_t T = 17, N = 128, K = 512;
+// every code, and so every product, at its largest, over rows of K values: a sum that outgrew its integer would show at the longest
+void check_largest(int64_t K, cudaStream_t s) {
+    const int64_t T = 17, N = 128;
     Case c{kQ8, T, N, K, K, false, {}, {}};
     c.w.resize((size_t) (N * K / 32 * 34));
     for (size_t b = 0; b < c.w.size(); b += 34) { const uint16_t d = to_half(0.01f); std::memcpy(&c.w[b], &d, 2); std::memset(&c.w[b + 2], 127, 32); }
@@ -166,6 +168,27 @@ void check_largest(cudaStream_t s) {
         c.x.assign((size_t) (T * K), to_half(sign ? -3.0f : 3.0f));
         check(c, 1e-3, sign ? "largest, neg." : "largest", s);
     }
+}
+
+// Each size a wave can take has a dot loop of its own, and the card's number of multiprocessors decides which one a call gets.  So the calls are looked up:
+// for every size the smallest with a tile just full, one token over and one short.
+void check_every_size(std::mt19937& rng, cudaStream_t s) {
+    cudaDeviceProp prop{};
+    ck(cudaGetDeviceProperties(&prop, 0), "device");
+    for (const int size : {12, 16, 20, 28})
+        for (const int over : {0, 1, size - 1}) {
+            int64_t T = 0, N = 0;
+            for (int64_t n = 256; n <= 2048; n *= 2)
+                for (int64_t t = size + over; t <= 2400; t += size)
+                    if (k::two_pass_tokens(t, n, prop.multiProcessorCount) == size) {
+                        if (N == 0 || t * n < T * N) { T = t; N = n; }
+                        break;
+                    }
+            char what[32];
+            std::snprintf(what, sizeof what, "%d a wave", size);
+            if (N == 0) { std::printf("  %s: no call of up to 2,400 tokens gets it with %d multiprocessors\n", what, prop.multiProcessorCount); ++g_fail; continue; }
+            check(random_case(kQ8, T, N, 512, 512, true, rng), kLimit, what, s);
+        }
 }
 
 void check_odd_values(std::mt19937& rng, cudaStream_t s) {
@@ -177,10 +200,18 @@ void check_odd_values(std::mt19937& rng, cudaStream_t s) {
         const Result r = run(c, "zeros", s);
         bool zero = true;
         for (int64_t n = 0; n < N; ++n) zero &= r.y[(size_t) (7 * N + n)] == 0.0f;
-        expect(zero && rel_rms(r, N, 0, c.T) < 1.3e-2, "a token of zeros gives zeros, a column of zeros is no harm");
+        expect(zero && rel_rms(r, N, 0, c.T) < kLimit, "a token of zeros gives zeros, a column of zeros is no harm");
         std::fill(c.x.begin(), c.x.end(), (uint16_t) 0);
         const Result z = run(c, "all zeros", s);
         expect(rel_rms(z, N, 0, c.T) == 0.0, "all activations zero");
+    }
+    {   // 256 columns of zeros beside small ones: evened out block by block, the zeros' weights would set the rows' scale
+        Case c = random_case(kQ8, 40, N, K, K, true, rng);
+        for (int64_t t = 0; t < c.T; ++t)
+            for (int64_t i = 0; i < K; ++i) c.x[(size_t) (t * K + i)] = i < 256 ? (uint16_t) 0 : to_bf16(1e-6f * from_bf16(c.x[(size_t) (t * K + i)]));
+        const double e = rel_rms(run(c, "empty block", s), N, 0, c.T);
+        std::printf("  empty block: relative RMS %.2e\n", e);
+        expect(e < kLimit, "256 columns of zeros do not drown the others");
     }
     {   // weights of zero
         Case c = random_case(kQ8, 20, N, K, K, false, rng);
@@ -197,7 +228,7 @@ void check_odd_values(std::mt19937& rng, cudaStream_t s) {
         for (const int64_t t : {5, 9}) for (int64_t n = 0; n < N; ++n) bad &= !std::isfinite(r.y[(size_t) (t * N + n)]);
         const double e = std::max({rel_rms(r, N, 0, 5), rel_rms(r, N, 6, 9), rel_rms(r, N, 10, c.T)});
         std::printf("  infinity: the other tokens' relative RMS %.2e\n", e);
-        expect(bad && e < 1.3e-2, bf16 ? "infinity and NaN stay with their tokens, BF16" : "infinity and NaN stay with their tokens, FP16");
+        expect(bad && e < kLimit, bf16 ? "infinity and NaN stay with their tokens, BF16" : "infinity and NaN stay with their tokens, FP16");
     }
 }
 
@@ -230,6 +261,7 @@ void check_refusals(std::mt19937& rng, cudaStream_t s) {
     refused("refused: a stride that breaks the alignment", [&] { return k::native_dense_two_pass(8, W, N, K, x, K + 4, Y, T, scr, need, s, false); });
     refused("refused: a stride under K", [&] { return k::native_dense_two_pass(8, W, N, K, x, K - 8, Y, T, scr, need, s, false); });
     refused("refused: a scratch one byte short", [&] { return k::native_dense_two_pass(8, W, N, K, x, K, Y, T, scr, need - 1, s, false); });
+    refused("refused: 8,448 inputs", [&] { return k::native_dense_two_pass(8, W, 128, 8448, x, 8448, Y, 1, scr, (size_t) 1 << 40, s, false); });
     refused("refused: no tokens", [&] { return k::native_dense_two_pass(8, W, N, K, x, K, Y, 0, scr, need, s, false); });
     cudaFree(W); cudaFree(X); cudaFree(scr); cudaFree(Y);
 }
@@ -243,17 +275,18 @@ int main() {
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
     std::mt19937 rng(11);
     for (const Fmt& f : {kIq4xs, kQ5k, kQ8}) {
-        for (const int64_t T : {1, 15, 16, 17, 127, 128, 129, 300}) check(random_case(f, T, 256, 512, 512, false, rng), 1.3e-2, "tokens", s);
-        check(random_case(f, 40, 128, 256, 256, false, rng), 1.3e-2, "smallest", s);
-        check(random_case(f, 40, 384, 1792, 1792, true, rng), 1.3e-2, "7 blocks", s);   // blocks a row that are no power of two
-        check(random_case(f, 40, 512, 4096, 4096, true, rng), 1.3e-2, "wide", s);
-        check(random_case(f, 40, 256, 512, 520, false, rng), 1.3e-2, "strided", s);
-        // columns of very different size, as a model's activations have them.  Without evening them out this is about 1.9e-2
-        check(random_case(f, 600, 256, 1024, 1024, true, rng, 1.0f), 1.3e-2, "uneven columns", s);
+        for (const int64_t T : {1, 15, 16, 17, 127, 128, 129, 300}) check(random_case(f, T, 256, 512, 512, false, rng), kLimit, "tokens", s);
+        check(random_case(f, 40, 128, 256, 256, false, rng), kLimit, "smallest", s);
+        check(random_case(f, 40, 384, 1792, 1792, true, rng), kLimit, "7 blocks", s);   // blocks a row that are no power of two
+        check(random_case(f, 40, 512, 4096, 4096, true, rng), kLimit, "wide", s);
+        check(random_case(f, 40, 256, 512, 520, false, rng), kLimit, "strided", s);
+        // columns of very different size, as a model's activations have them.  Without evening them out this is about 3e-2
+        check(random_case(f, 600, 256, 1024, 1024, true, rng, 1.0f), kLimit, "uneven columns", s);
     }
-    check(random_case(kQ8, 40, 256, 8192, 8192, true, rng), 1.3e-2, "hc_down", s);
-    check(random_case(kQ5k, 40, 8192, 2048, 2048, true, rng), 1.3e-2, "gdn qkv", s);
-    check_largest(s);
+    check(random_case(kQ8, 40, 256, 8192, 8192, true, rng), kLimit, "hc_down", s);
+    check(random_case(kQ5k, 40, 8192, 2048, 2048, true, rng), kLimit, "gdn qkv", s);
+    for (const int64_t K : {512, 8192}) check_largest(K, s);
+    check_every_size(rng, s);
     check_odd_values(rng, s);
     check_refusals(rng, s);
     std::printf(g_fail ? "native_dense_two_pass_parity: %d FAILED\n" : "native_dense_two_pass_parity: ok\n", g_fail);
