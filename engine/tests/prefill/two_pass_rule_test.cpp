@@ -48,8 +48,9 @@ int main() {
     CHECK(two_pass_tokens(3840, 8192, 0) == 20);    // a card that did not say
     CHECK(two_pass_tokens(0, 8192, 24) == 20);
     // launches of experts
-    CHECK(!two_pass_experts_win(147 * 16, 16));   // 1.02
-    CHECK(two_pass_experts_win(171 * 16, 16));    // 0.97
+    CHECK(two_pass_experts_win(70 * 16, 16));     // whole prompts are as fast with 35 to 70
+    CHECK(!two_pass_experts_win(70 * 16 - 1, 16));
+    CHECK(two_pass_experts_win(171 * 16, 16));
     CHECK(two_pass_experts_win(500, 1));
     CHECK(!two_pass_experts_win(0, 0));
     CHECK(!two_pass_experts_win(0, 16));

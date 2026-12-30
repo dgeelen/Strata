@@ -42,7 +42,8 @@ inline int two_pass_tokens(int64_t tokens, int64_t N, int processors) {
 }
 
 /// A launch of `groups` experts with `entries` tokens between them.  Every expert's weights are unpacked for it alone (~24 us), so its share of tokens decides.
-/// The threshold is not sharp: whole prompts (Qwen4-35B-A3B, IQ4_XS, 2,048 x 512) are read equally fast with 60 to 160 here.
-inline bool two_pass_experts_win(int64_t entries, int64_t groups) { return groups > 0 && entries >= 160 * groups; }
+/// The threshold is not sharp: 40 real texts of ~1.9k tokens (Qwen4-35B-A3B, IQ4_XS, 2,048 x 512) are read equally fast with 35 to 70 here, and 1% slower with
+/// 160.  The highest of those leaves the most launches to the one-pass kernels, whose scales are finer.
+inline bool two_pass_experts_win(int64_t entries, int64_t groups) { return groups > 0 && entries >= 70 * groups; }
 
 }  // namespace strata::kernels
