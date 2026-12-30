@@ -32,6 +32,7 @@
 #include "strata/core/run_manifest.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
+#include "strata/prefill/side_upload.hpp"
 #include "strata/prefill/staged_group_rule.hpp"
 #include "strata/prefill/staged_fo_rule.hpp"
 #include "strata/prefill/ple_batch_cap.hpp"
@@ -471,6 +472,20 @@ inline bool staged_group_gather() {
         return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
+}
+// STRATA_CPU_ROWS_SIDE=1 (opt-in, side_upload.hpp): the CPU share's rows are copied up beside the GPU's experts, not after them
+inline bool cpu_rows_side() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_CPU_ROWS_SIDE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+void cpu_rows_side_say(bool beside) {   // once for each outcome
+    static std::atomic<bool> said_beside{false}, said_not{false};
+    if (beside && !said_beside.exchange(true)) std::fprintf(stderr, "prefill: the CPU's expert rows are copied beside the GPU's experts (STRATA_CPU_ROWS_SIDE=1)\n");
+    if (!beside && !said_not.exchange(true))
+        std::fprintf(stderr, "prefill: STRATA_CPU_ROWS_SIDE=1: no stream or event for the CPU's expert rows, so they are copied after the GPU's experts\n");
 }
 // STRATA_PREFILL_STREAM_AHEAD=0 keeps the previous routed-only upload schedule (A/B).
 inline bool stream_ahead_enabled() {
@@ -2113,6 +2128,7 @@ struct Prefill::Impl {
     float *cpu_x = nullptr, *cpu_rows = nullptr, *cpu_ones = nullptr;
     size_t cpu_x_n = 0, cpu_rows_n = 0, cpu_ones_n = 0;
     cudaStream_t cpu_x_stream = nullptr;
+    cudaEvent_t cpu_rows_up = nullptr;   // STRATA_CPU_ROWS_SIDE
     cudaEvent_t cpu_x_ready = nullptr, cpu_x_done = nullptr;
     bool cpu_dead = false;   // a pinned buffer of the share could not be had (host memory is short): the GPU does it all
     std::vector<uint8_t> cpu_nact;
@@ -2493,6 +2509,7 @@ void Prefill::release() {
     impl_->tok_up.release();
     impl_->up_ring.release();
     if (impl_->cpu_x_stream) { (void) cudaStreamSynchronize(impl_->cpu_x_stream); (void) cudaStreamDestroy(impl_->cpu_x_stream); }
+    if (impl_->cpu_rows_up) (void) cudaEventDestroy(impl_->cpu_rows_up);
     if (impl_->cpu_x_ready) (void) cudaEventDestroy(impl_->cpu_x_ready);
     if (impl_->cpu_x_done) (void) cudaEventDestroy(impl_->cpu_x_done);
     for (float* p : {impl_->cpu_x, impl_->cpu_rows, impl_->cpu_ones})
@@ -11103,8 +11120,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         stats_.cpu_share = cpu_share_env() >= 0.0 ? cpu_share_env() : m.cpu_share_now;
                         const int64_t r0c = cpu_at;
-                        cudaMemcpyAsync(m.Dm + (size_t) r0c * N, m.cpu_rows, (size_t) rows_cpu * N * sizeof(float),
-                                        cudaMemcpyHostToDevice, m.cs);
+                        // (the GPU's experts write other rows of Dm)
+                        const bool beside = cpu_rows_side() && strata::prefill::side_upload(m.Dm + (size_t) r0c * N, m.cpu_rows, (size_t) rows_cpu * N * sizeof(float),
+                                                                                            m.cpu_x_stream, m.cpu_rows_up, m.cs);
+                        if (cpu_rows_side()) cpu_rows_side_say(beside);
+                        if (!beside)
+                            cudaMemcpyAsync(m.Dm + (size_t) r0c * N, m.cpu_rows, (size_t) rows_cpu * N * sizeof(float),
+                                            cudaMemcpyHostToDevice, m.cs);
                         if (use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off)
                             cudaMemcpyAsync(m.row_sd + r0c, m.cpu_ones, (size_t) rows_cpu * sizeof(float),
                                             cudaMemcpyHostToDevice, m.cs);
@@ -11892,6 +11914,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     if (const cudaError_t cst = cudaStreamSynchronize(m.copy); cst != cudaSuccess) {
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
+    }
+    if (m.cpu_rows_up) {   // STRATA_CPU_ROWS_SIDE: the rows of the CPU's experts went up on this stream
+        if (const cudaError_t cst = cudaStreamSynchronize(m.cpu_x_stream); cst != cudaSuccess) {
+            err = std::string("prefill: the CPU's expert rows: ") + cudaGetErrorString(cst);
+            return false;
+        }
     }
     if (kv_prefetch) {
         if (const cudaError_t cst = cudaStreamSynchronize(m.kv_copy); cst != cudaSuccess) {

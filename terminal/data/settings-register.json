@@ -8021,6 +8021,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_CPU_ROWS_SIDE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 475,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "opt-in: the rows the CPU share computes for a prompt chunk are copied to the GPU on a stream of their own, while the GPU's experts still run, instead of on the compute stream after them. The CPU usually finishes first. Same bytes. GTX 1660 Ti with Qwen4-35B-A3B, real texts of about 1,900 tokens: 1.4% faster. Unset or 0: off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_CPU_YMM",
    "backends": [
     "cpu"
