@@ -180,6 +180,8 @@ struct PleIoOptions {
     /// (see PleReader::set_keepalive).
     double keepalive_ms = 0;
     double keepalive_window_s = 60;
+    /// Direct mode with the I/O worker only: a copy of the file on another drive that shares a prompt's reads (PleReader::open_second); empty = none.
+    std::string second_path;
 };
 
 /// The PLE table.  Held by pointer-to-impl so this header does not drag `<windows.h>` into every

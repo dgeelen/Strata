@@ -80406,6 +80406,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PLE_SECOND",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 8404,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "opt-in: the path of a byte-identical copy of the PLE table's file on another drive. Batches of more than 512 reads (a prompt's rows) are then read from both drives at once, each as fast as it can; smaller ones from the first only. Same bytes. With --ple-io direct. A table on a Samsung 960 EVO (NVMe) and a copy on an 860 EVO (SATA), Qwen4-35B-A3B on a GTX 1660 Ti, real texts of about 1,900 tokens: the PLE stage 58 -> 41 ms, prompts 1% faster. Unset: off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PLE_TRACE",
    "backends": [
     "sycl"

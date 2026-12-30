@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (1065)
+## Switches you can turn on (1066)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -841,6 +841,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PLE_BONUS_EARLY` | number | NVIDIA and AMD | - |
 | `STRATA_PLE_COMPACT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md) |
 | `STRATA_PLE_COPY_STREAM` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md) |
+| `STRATA_PLE_SECOND` | text | NVIDIA and AMD | - |
 | `STRATA_POOL_CCD_LOCAL` | on / off | CPU | - |
 | `STRATA_POOL_CORES` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
 | `STRATA_POOL_SPIN_US` | number | CPU | [DETAILS.md](DETAILS.md) |

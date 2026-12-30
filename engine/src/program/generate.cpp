@@ -8956,6 +8956,7 @@ int main(int argc, char** argv) {
             pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
             if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
         }
+        if (const char* second = ::strata::program::RuntimeConfig::value("STRATA_PLE_SECOND"); second != nullptr && *second) pio.second_path = second;
         if (!ple_table.open(o.ple_gguf, err, pio)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -9168,6 +9169,9 @@ int main(int argc, char** argv) {
                          ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
                          ple_auto_ram ? "--ple-io ram chosen by the residency policy" : "--ple-io ram",
                          std::chrono::duration<double>(Clock::now() - tpl).count());
+        if (!pio.second_path.empty())
+            std::fprintf(stderr, pio.mode == strata::kernels::PleIo::Direct ? "strata generate: prompts read the PLE table from a second drive as well: %s (STRATA_PLE_SECOND)\n"
+                                                                            : "strata generate: STRATA_PLE_SECOND (%s) is not used: only --ple-io direct reads from a drive\n", pio.second_path.c_str());
         if (pio.keepalive_ms > 0)
             std::fprintf(stderr, "strata generate: the SSD is kept awake while rows are read: one page of the table after "
                                  "%.0f ms without a read, until %.0f s after the last request "

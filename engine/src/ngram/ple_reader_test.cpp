@@ -391,6 +391,43 @@ void prefetched_keys_are_reused(const std::string& dir) {
     if (g_fail == 0) std::printf("ple prefetched-key reuse (reordered, duplicated, subset), Direct vs Mmap bytes: OK\n");
 }
 
+/// STRATA_PLE_SECOND (PleIoOptions::second_path): the table with a copy of its file gives the floats it gives without, a prompt's rows
+/// come from both files, and a file that is no copy refuses the open.
+void second_copy_gives_the_same_table(const std::string& dir) {
+    const k::PleFormatInfo* fmt = nullptr;
+    for (int i = 0; i < k::ple_format_count(); ++i)
+        if (std::string(k::ple_formats()[i].name) == "IQ4_NL") fmt = &k::ple_formats()[i];
+    if (fmt == nullptr) { CHECK(false, "no IQ4_NL format"); return; }
+    const uint32_t rows = 100000;
+    const std::string path = write_format_table(dir, *fmt, rows), copy = path + ".second";
+    if (path.empty()) { CHECK(false, "cannot write the table"); return; }
+    std::filesystem::copy_file(path, copy, std::filesystem::copy_options::overwrite_existing);
+    const size_t tokens = 1500, tok = (size_t) k::PLE_N_HEADS * k::PLE_HEAD_DIM;
+    std::mt19937 rng(11);
+    std::vector<uint32_t> r(tokens * k::PLE_N_HEADS);
+    for (auto& x : r) x = rng() % rows;
+    std::vector<float> out[2];
+    for (int second = 0; second < 2; ++second) {
+        k::PleTable t;
+        k::PleIoOptions io;
+        io.mode = k::PleIo::Direct;
+        if (second) io.second_path = copy;
+        std::string err;
+        if (!t.open(path, err, io)) { CHECK(false, "open (second %d): %s", second, err.c_str()); return; }
+        out[second].resize(tokens * tok);
+        CHECK(t.gather_batch(r.data(), tokens, out[second].data(), err), "gather (second %d): %s", second, err.c_str());
+        CHECK((t.io_report().find("from the second drive") != std::string::npos) == (second == 1), "second %d: %s", second, t.io_report().c_str());
+    }
+    CHECK(std::memcmp(out[0].data(), out[1].data(), out[0].size() * sizeof(float)) == 0, "the second copy changes the floats");
+    k::PleTable t;
+    k::PleIoOptions io;
+    io.mode = k::PleIo::Direct;
+    io.second_path = copy + ".missing";
+    std::string err;
+    CHECK(!t.open(path, err, io) && !err.empty() && !t.is_open(), "a missing second copy does not refuse the open");
+    if (g_fail == 0) std::printf("ple table with a second copy of its file: OK\n");
+}
+
 /// #3602: the table the way the engine uses it - one PleTable shared by the prompt path (big gather_batch calls on a
 /// thread of their own, as prefill's std::async does), the decode window (prefetch_rows for each token, then
 /// gather_batch of the window) and the single-token gather, all at once, with a row cache that evicts all the time
@@ -874,6 +911,7 @@ void all_formats_round_trip(const std::string& dir) {
     bf16_widening_is_exact();                      // BF16's own claim: a shift, exact for every pattern
     bad_sizes_are_refused(dir);
     prefetched_keys_are_reused(dir);
+    second_copy_gives_the_same_table(dir);
     table_is_consistent_under_concurrent_use(dir);
     CHECK(k::ple_format_count() > 0, "no formats");
     for (int i = 0; i < k::ple_format_count(); ++i) {

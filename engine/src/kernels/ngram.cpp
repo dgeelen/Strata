@@ -742,6 +742,10 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             return false;
         }
         impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
+        if (!io.second_path.empty() && !impl_->reader.open_second(io.second_path, err)) {
+            close();
+            return false;
+        }
         impl_->n_rows = n_rows;
     }
     if (io.mode == PleIo::Anon) {
@@ -1635,6 +1639,8 @@ std::string PleTable::io_report() const {
                   (unsigned long long) s.reads, (double) s.bytes / 1e6, s.percentile(0.5), s.percentile(0.99),
                   s.wait_us / 1000.0, s.submit_us / 1000.0, (unsigned long long) impl_->reader.cache_size(),
                   (unsigned long long) impl_->reader.cache_capacity());
+    if (s.second_reads > 0 && n > 0 && n < (int) sizeof buf)
+        n += std::snprintf(buf + n, sizeof buf - (size_t) n, ", %llu of the reads from the second drive", (unsigned long long) s.second_reads);
     if (s.keepalive_reads > 0 && n > 0 && n < (int) sizeof buf)
         std::snprintf(buf + n, sizeof buf - (size_t) n, ", SSD kept awake by %llu reads (slowest %.1f ms)",
                       (unsigned long long) s.keepalive_reads, s.keepalive_us_max / 1000.0);

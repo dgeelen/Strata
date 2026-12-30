@@ -32,6 +32,7 @@ struct ReaderStats {
     uint64_t cache_hits = 0;      ///< rows served from the row cache
     uint64_t dedup_rows = 0;      ///< rows that shared a page already being read in the same ticket
     uint64_t reads = 0;           ///< SSD read requests issued
+    uint64_t second_reads = 0;    ///< how many of them went to the second drive (`open_second`)
     uint64_t bytes = 0;           ///< bytes read from the SSD
     double wait_us = 0;           ///< time `collect` spent blocked
     double submit_us = 0;         ///< time spent inside the read submission call (non-zero = it blocks)
@@ -61,6 +62,13 @@ public:
     /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page.
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
               uint64_t cache_rows, std::string& err, bool io_thread = true, uint32_t row_bytes = ROW_BYTES);
+    /// A byte-identical copy of the file on another drive, which then takes part in large batches: while at least `min_queue` reads wait
+    /// their turn, it takes some from the end of the queue, so each drive does as many as it is fast enough for.  A batch
+    /// below that (a token, a decode window of up to 32 tokens x 16 rows) has the first drive to itself.  Needs `io_thread`; call it
+    /// after `open` and before the first `issue`; `close` closes it too.  False: `err` says why, and the
+    /// reader goes on with one drive.  Refused are a file of another size and one that differs in
+    /// one of 65 pages from first to last.  That is a sample: it finds a broken-off copy, not one wrong byte in the middle.
+    bool open_second(const std::string& path, std::string& err, uint32_t max_inflight = 64, size_t min_queue = 513);
     uint32_t row_bytes() const;
     void close();
     bool is_open() const;

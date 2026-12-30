@@ -138,9 +138,11 @@ struct TicketState {
 // THREADING. With `io_thread` (the default) one worker thread owns every DirectFile call: it submits queued jobs
 // and reaps completions, so `issue` on the caller's thread only builds jobs and wakes it (~11 us per ReadFile
 // no longer lands on the host loop). `mu` guards everything below except `file`, which only the worker touches
-// (plus `wake`, which is thread-safe). Without `io_thread` the caller does all of it, as before.
+// (plus `wake`, which is thread-safe). `open_second` adds a second thread, which owns `second.file` and its buffers
+// in the same way and shares the queue. Without `io_thread` the caller does all of it, as before.
 struct PleReader::Impl {
     DirectFile file;
+    std::string path;
     uint64_t table_offset = 0;
     uint64_t n_rows = 0;
     uint32_t row_bytes = ROW_BYTES;
@@ -170,6 +172,20 @@ struct PleReader::Impl {
     std::condition_variable cv_work;      // worker: there is something to submit
     std::condition_variable cv_done;      // collectors: a ticket may have completed
     std::thread worker;
+
+    // `open_second`: another drive with the same file, and a thread that owns its DirectFile.  `mu` guards the rest, as above.
+    struct Second {
+        DirectFile file;
+        uint8_t* slab = nullptr;
+        uint32_t max_inflight = 0;            // 0: there is none
+        size_t min_queue = 0;
+        std::vector<uint32_t> free_slots;
+        std::vector<Job> inflight;
+        std::condition_variable cv;           // the queue is long enough, or stop
+        std::thread worker;
+        uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * 2 * PAGE; }
+        bool busy() const { return free_slots.size() < max_inflight; }
+    } second;
 
     uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * 2 * PAGE; }
     bool busy() const { return free_slots.size() < max_inflight || !delayed.empty(); }
@@ -259,19 +275,26 @@ struct PleReader::Impl {
             free_slots.push_back(s);
             return error.empty() ? pump() : true;
         }
+        const bool landed = land(j, c, slot_buf(s));
+        free_slots.push_back(s);
+        if (!landed) return false;
+        return error.empty() ? pump() : true;
+    }
+
+    /// A read of rows has completed: its rows go to their places and into the cache, and its ticket has one read less to wait for.
+    /// False: the read failed, `error` says so and the queue is dropped.
+    bool land(Job& j, const Completion& c, const uint8_t* buf) {
         if (!c.ok) {
             error = "PleReader: a table read failed";
             cancel_queued();
             j.uses.clear();
             auto it = tickets.find(j.ticket);
             if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
-            free_slots.push_back(s);
             return false;
         }
         strata::core::progress_beat();   // #4682: a slow drive that still returns rows is not a stopped engine (--ple-io direct: random 4 KiB reads, 16 a token)
         record_latency(now_us() - j.issued_us);
         stats.bytes += c.bytes;
-        const uint8_t* buf = slot_buf(s);
         for (const Use& u : j.uses) {
             if (u.in_page + row_bytes > c.bytes) {
                 error = "PleReader: short read inside the table";
@@ -279,7 +302,6 @@ struct PleReader::Impl {
                 j.uses.clear();
                 auto it = tickets.find(j.ticket);
                 if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
-                free_slots.push_back(s);
                 return false;
             }
         }
@@ -290,8 +312,54 @@ struct PleReader::Impl {
         auto it = tickets.find(j.ticket);
         if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
         j.uses.clear();
-        free_slots.push_back(s);
-        return error.empty() ? pump() : true;
+        return true;
+    }
+
+    /// The second drive may take a read: enough of them wait, and none is to be held back (fault injection is the first drive's).
+    bool second_may_take() const { return error.empty() && delay_us == 0 && queue.size() >= second.min_queue && !queue.back().keepalive; }
+
+    /// From the END of the queue: it is sorted by offset, and the first drive works from the front.
+    void second_loop() {
+        std::unique_lock<std::mutex> lk(mu);
+        for (;;) {
+            if (!second.busy()) second.cv.wait(lk, [&] { return stop || second_may_take(); });
+            while (!stop && !second.free_slots.empty() && second_may_take()) {
+                const uint32_t s = second.free_slots.back();
+                second.free_slots.pop_back();
+                Job& j = second.inflight[s];
+                j = std::move(queue.back());
+                queue.pop_back();
+                j.issued_us = now_us();
+                if (!second.file.submit(j.offset, second.slot_buf(s), j.length, s, error)) {
+                    if (error.empty()) error = "PleReader: submit failed";
+                    j.uses.clear();
+                    auto it = tickets.find(j.ticket);
+                    if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
+                    second.free_slots.push_back(s);
+                    cancel_queued();
+                    cv_done.notify_all();
+                    break;
+                }
+                ++stats.reads;
+                ++stats.second_reads;
+                stats.submit_us += now_us() - j.issued_us;
+            }
+            if (!second.busy()) {
+                if (stop) return;
+                continue;
+            }
+            lk.unlock();
+            Completion got[64];
+            const int n = second.file.wait(got, 64, -1);
+            lk.lock();
+            for (int i = 0; i < n; ++i) {
+                if (got[i].tag >= second.inflight.size()) continue;
+                const uint32_t s = (uint32_t) got[i].tag;
+                (void) land(second.inflight[s], got[i], second.slot_buf(s));   // a failure is in `error`, for whoever collects
+                second.free_slots.push_back(s);
+            }
+            cv_done.notify_all();
+        }
     }
 
     /// Completions (or wake packets) just returned by `file.wait`, applying fault injection.
@@ -383,6 +451,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
     if (!impl_->file.open(path, err)) return false;
+    impl_->path = path;
     impl_->row_bytes = row_bytes;
     if (table_offset + n_rows * (uint64_t) row_bytes > impl_->file.size()) {
         err = "PleReader: the table extends past the end of " + path;
@@ -423,6 +492,61 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     return true;
 }
 
+bool PleReader::open_second(const std::string& path, std::string& err, uint32_t max_inflight, size_t min_queue) {
+    Impl& m = *impl_;
+    if (!m.file.is_open() || !m.threaded) { err = "PleReader: a second drive needs an open reader with an I/O thread"; return false; }
+    if (m.second.max_inflight != 0) { err = "PleReader: there is a second drive already"; return false; }
+    if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
+    if (!m.second.file.open(path, err)) return false;
+    const auto give_up = [&](const std::string& why) {
+        m.second.file.close();
+        DirectFile::free_aligned(m.second.slab);
+        m.second.slab = nullptr;
+        err = "PleReader: " + path + ": " + why;
+        return false;
+    };
+    if (m.second.file.size() != m.file.size()) return give_up("not the size of " + m.path);
+    m.second.slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * 2 * PAGE);
+    if (m.second.slab == nullptr) return give_up("cannot allocate read buffers");
+    {
+        // Read the way the rows will be, so that a drive that cannot serve such reads is refused here. The first file is opened again,
+        // because the worker owns the completions of `m.file`. The last page is one of those compared: a copy that was broken off can
+        // have the full size and end in zeros.
+        DirectFile first;
+        if (!first.open(m.path, err)) return give_up(err);
+        std::string why;
+        const auto read_page = [&why](DirectFile& f, uint64_t at, uint8_t* to) -> int64_t {
+            if (!f.submit(at, to, PAGE, 0, why)) return -1;
+            Completion c;
+            while (f.wait(&c, 1, -1) != 1 || c.tag != 0) {}
+            if (!c.ok) why = "a read failed";
+            return c.ok ? (int64_t) c.bytes : -1;
+        };
+        const uint64_t last = (m.file.size() - 1) / PAGE;
+        uint8_t* const pa = m.second.slab;
+        uint8_t* const pb = pa + PAGE;
+        for (uint64_t i = 0; i <= 64; ++i) {
+            const uint64_t at = last * i / 64 * PAGE;
+            const int64_t na = read_page(first, at, pa), nb = na < 0 ? -1 : read_page(m.second.file, at, pb);
+            if (nb < 0) return give_up(why);
+            if (na == 0 || na != nb || std::memcmp(pa, pb, (size_t) na) != 0) return give_up("not a copy of " + m.path);
+        }
+    }
+    std::lock_guard<std::mutex> lk(m.mu);
+    m.second.min_queue = std::max<size_t>(1, min_queue);
+    m.second.inflight.assign(max_inflight, Job{});
+    m.second.free_slots.clear();
+    for (uint32_t s = max_inflight; s-- > 0;) m.second.free_slots.push_back(s);
+    m.second.max_inflight = max_inflight;
+    try {
+        m.second.worker = std::thread([&m] { strata::aux_cpus::pin_current_thread(); m.second_loop(); });
+    } catch (const std::exception& e) {
+        m.second.max_inflight = 0;
+        return give_up(std::string("cannot create its I/O worker: ") + e.what());
+    }
+    return true;
+}
+
 void PleReader::close() {
     Impl& m = *impl_;
     if (m.worker.joinable()) {
@@ -432,9 +556,17 @@ void PleReader::close() {
             m.queue.clear();                       // unsubmitted work is dropped; in-flight reads still drain
         }
         m.cv_work.notify_all();
+        m.second.cv.notify_all();
         m.file.wake();
         m.worker.join();
     }
+    if (m.second.worker.joinable()) m.second.worker.join();   // it returns once its reads are in
+    m.second.file.close();
+    DirectFile::free_aligned(m.second.slab);
+    m.second.slab = nullptr;
+    m.second.max_inflight = 0;
+    m.second.inflight.clear();
+    m.second.free_slots.clear();
     // Outstanding reads must finish before their buffers are released (caller-thread mode, or a worker that
     // stopped on an error).
     if (m.file.is_open()) {
@@ -593,6 +725,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         if (has_jobs) {
             m.cv_work.notify_one();
             m.file.wake();                         // in case the worker is blocked in the port
+            if (m.second.max_inflight != 0 && n_jobs >= m.second.min_queue) m.second.cv.notify_one();
         } else if (rearm) {
             m.cv_work.notify_one();                // the keep-alive had lapsed: start it again
         }
