@@ -56,7 +56,7 @@ struct Launch {
     int odd_token = -1;              // a token with an activation that is not finite
     const char* what;
     float odd = std::numeric_limits<float>::infinity();
-    bool odd_weight = false;         // one gate block of the first blob has an infinite scale
+    uint16_t odd_weight = 0;         // the FP16 scale of one gate block of the first blob, when not 0
     bool largest = false;            // every weight and activation code at its largest: the longest integer sums
     int missing = -1;                // an expert without weights (a null pointer): it adds zeros
 };
@@ -76,7 +76,7 @@ void check(const Launch& c, double limit, std::mt19937& rng, cudaStream_t s) {
         for (size_t i = 0; i < w.size(); ++i) if (i % 136 >= 2) w[i] = 0;
         std::fill(x.begin(), x.end(), 1.0f);
     }
-    if (c.odd_weight) { const uint16_t inf = 0x7c00; std::memcpy(&w[3 * L.gu_row], &inf, 2); }
+    if (c.odd_weight) std::memcpy(&w[3 * L.gu_row], &c.odd_weight, 2);
     uint8_t* const W = up(w);
     float* const X = up(x);
     std::vector<uint8_t> xq((size_t) (tokens * c.H / 32) * 36);
@@ -159,7 +159,7 @@ void check(const Launch& c, double limit, std::mt19937& rng, cudaStream_t s) {
                 for (int64_t i = 0; i < H; ++i) zeros &= row[i] == 0.0f;
                 continue;
             }
-            if (tok[(size_t) e] == c.odd_token || (c.odd_weight && g % blobs == 0)) {
+            if (tok[(size_t) e] == c.odd_token || (c.odd_weight != 0 && g % blobs == 0)) {
                 for (int64_t i = 0; i < H; ++i) odd_ok &= !std::isfinite(row[i]);
                 continue;
             }
@@ -209,6 +209,8 @@ void check_refusals(cudaStream_t s) {
     refused("refused: rows of 256 features, 8 bytes out of step", layout(kIq4xs, kIq4xs, 1024, 256));
     refused("refused: a scratch one byte short", layout(kIq4xs, kIq4xs, 1024, 512), 1);
     refused("refused: no entries", layout(kIq4xs, kIq4xs, 1024, 512), 0, 0);
+    refused("refused: 4,352 inputs", layout(kIq4xs, kIq4xs, 4352, 512));
+    refused("refused: 4,608 hidden features", layout(kIq4xs, kIq4xs, 1024, 4608));
     k::NativeExpertLayout L = layout(kIq4xs, kIq4xs, 1024, 512);
     L.down_off += 8;
     refused("refused: down weights at 8 bytes", L);
@@ -222,23 +224,26 @@ int main() {
     cudaStream_t s = nullptr;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
     std::mt19937 rng(12);
-    const double kLimit = 2.3e-2;   // 1.8e-2 to 2.1e-2 measured
+    const double kLimit = 3.8e-2;   // 2.1e-2 to 3.5e-2 measured: a row of weights, a token's activations and its hidden features have one int8 scale each
     check({512, 512, {1}, 0, 0, -1, "one entry"}, kLimit, rng, s);
-    check({512, 512, {15, 16, 17, 1, 33}, 0, 0, -1, "around the tiles' edges"}, kLimit, rng, s);
+    check({512, 512, {19, 20, 21, 1, 41}, 0, 0, -1, "around the tiles' edges"}, kLimit, rng, s);
     check({512, 512, {0, 5, 0, 0, 20, 0}, 0, 0, -1, "experts without tokens"}, kLimit, rng, s);
     check({512, 512, {0, 0}, 0, 0, -1, "no tokens at all"}, kLimit, rng, s);
     check({512, 512, {9, 40, 3}, 7, 0, -1, "a first entry that is not 0"}, kLimit, rng, s);
     check({512, 512, {130, 200, 1}, 0, 0, -1, "more than one block"}, kLimit, rng, s);
     check({1536, 1024, {20, 30}, 0, 0, -1, "other widths"}, kLimit, rng, s);
+    check({4096, 512, {20, 3}, 0, 0, -1, "the widest input"}, kLimit, rng, s);
+    check({512, 4096, {20, 3}, 0, 0, -1, "the most hidden features"}, kLimit, rng, s);
     check({512, 512, {300, 300}, 0, 1.0f, 5, "a token with an infinity"}, kLimit, rng, s);
     check({512, 512, {300, 300}, 0, 1.0f, 5, "a token with a NaN scale", std::numeric_limits<float>::quiet_NaN()}, kLimit, rng, s);
-    check({512, 512, {30, 40}, 0, 0, -1, "a weight with an infinity", 0.0f, true}, kLimit, rng, s);
+    check({512, 512, {30, 40}, 0, 0, -1, "a weight with an infinity", 0.0f, 0x7c00}, kLimit, rng, s);
+    check({512, 512, {30, 40}, 0, 0, -1, "a weight with a NaN scale", 0.0f, 0x7e00}, kLimit, rng, s);
     check({512, 512, {300, 300}, 0, 1.0f, -1, "uneven columns"}, kLimit, rng, s);
     check({2048, 512, {3, 20, 7, 0, 12, 1, 9, 2, 0, 16, 4, 5, 8, 6, 3, 2}, 0, 0.8f, -1, "Qwen4-35B-A3B"}, kLimit, rng, s);
     check({2048, 512, {250, 170}, 0, 0.8f, -1, "Qwen4-35B-A3B, a full load"}, kLimit, rng, s);
-    check({2048, 512, {20, 3}, 0, 0, -1, "every code at its largest", 0.0f, false, true}, kLimit, rng, s);
-    check({2048, 512, {20, 40, 3}, 0, 0, -1, "an expert without weights", 0.0f, false, false, 1}, kLimit, rng, s);
-    check({512, 512, {300, 300}, 0, 0, 5, "the same, with a NaN token", std::numeric_limits<float>::quiet_NaN(), false, false, 1}, kLimit, rng, s);
+    check({2048, 512, {20, 3}, 0, 0, -1, "every code at its largest", 0.0f, 0, true}, kLimit, rng, s);
+    check({2048, 512, {20, 40, 3}, 0, 0, -1, "an expert without weights", 0.0f, 0, false, 1}, kLimit, rng, s);
+    check({512, 512, {300, 300}, 0, 0, 5, "the same, with a NaN token", std::numeric_limits<float>::quiet_NaN(), 0, false, 1}, kLimit, rng, s);
     check_refusals(s);
     std::printf(g_fail ? "native_expert_two_pass_parity: %d FAILED\n" : "native_expert_two_pass_parity: ok\n", g_fail);
     return g_fail ? 1 : 0;

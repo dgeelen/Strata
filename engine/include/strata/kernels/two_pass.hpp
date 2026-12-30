@@ -1,11 +1,10 @@
 // include/strata/kernels/two_pass.hpp - int8 matrix products in two passes (CUDA; src/kernels/cuda/two_pass.cu).
 //
 // The one-pass kernels (native_dense_i8, native_expert_i8) load, unpack and multiply in one kernel and spend more than half their cycles waiting.  Here a
-// first pass unpacks the weights to int8 and quantizes the activations, both with coarse scales and in the order the second pass reads them; the
-// second is a bare dot loop, without barriers or shared memory.  A dense product has one scale a row, so that its loop adds up whole numbers and makes them
-// floats at the end of the row; an expert has one per 256 values, and per 64 hidden features.
+// first pass unpacks the weights to int8 and quantizes the activations, both with one scale a row and in the order the second pass reads them;
+// the second is a bare dot loop, without barriers or shared memory, that adds up whole numbers and makes them floats at the end of the row.
 //
-// Those scales are coarser than the one-pass kernels' one per 32 values.  To make up for that the columns are evened out first: activations are divided by, and
+// One scale a row is coarser than the one-pass kernels' one per 32 values.  To make up for that the columns are evened out first: activations are divided by, and
 // weights multiplied by, the square root of the column's largest activation, which leaves the product as it is.
 #pragma once
 
@@ -38,7 +37,7 @@ bool hc_up_mix_two_pass(int ggml_type, const void* W, const uint16_t* X_bf16, co
 /// Bytes of scratch native_expert_two_pass needs for `entries` entries of at most `groups` experts.
 size_t native_expert_two_pass_scratch_bytes(const NativeExpertLayout& L, int64_t groups, int64_t entries) noexcept;
 /// native_expert_i8's product (iq_kernels.hpp, the same arguments): out[ent_dst[e]] = down (silu(gate x) * up x) for the tokens x = x_q8_1[ent_tok[e]] of every
-/// expert.  Entry `grp_start[0]` is the first.  Covered: gate, up and down in IQ4_XS, n_embd and n_ff multiples of 512 (so that
+/// expert.  Entry `grp_start[0]` is the first.  Covered: gate, up and down in IQ4_XS, n_embd and n_ff multiples of 512 up to 4,096 (so that
 /// every row starts at 16 bytes), blobs aligned to 16 bytes, which the caller sees to, a scratch large enough.  False: not covered, nothing launched.
 bool native_expert_two_pass(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                             const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1, void* scratch, size_t scratch_bytes, float* out,
