@@ -2567,6 +2567,24 @@ bool Gemm::hc_up_mix(int ggml_type, const void* W_blocks, const uint16_t* X_bf16
 #endif
 }
 
+#if !defined(__HIPCC__)
+int Gemm::codes_wave(int64_t T, int64_t N, int64_t K) {
+    if (two_pass() < 1 || !strata::kernels::two_pass_dense_wins(T, N, K)) return 0;
+    if (strata::kernels::native_dense_two_pass_scratch_bytes(T, N, K) > (size_t) scratch_elems_ * sizeof(uint16_t)) return 0;
+    return strata::kernels::two_pass_wave(T, N);
+}
+bool Gemm::codes_ratio(int ggml_type, const void* W_blocks, int64_t N, int64_t K, const float* input_scale, float* ratio) {
+    if (!strata::kernels::two_pass_ratio(ggml_type, W_blocks, N, K, input_scale, ratio, scratch_, (size_t) scratch_elems_ * sizeof(uint16_t), stream_)) return false;
+    if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);   // as in native_i8
+    return true;
+}
+bool Gemm::native_codes(int ggml_type, const void* W_blocks, const int8_t* codes, const float* scales, int wave, const float* factors, float* Y, int64_t T, int64_t N, int64_t K) {
+    if (!strata::kernels::native_dense_two_pass_codes(ggml_type, W_blocks, N, K, codes, scales, wave, factors, Y, T, scratch_, (size_t) scratch_elems_ * sizeof(uint16_t), stream_)) return false;
+    if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);   // as in native_i8
+    return true;
+}
+#endif
+
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx, const uint16_t* X_bf16) {
 #ifdef STRATA_USE_HIP

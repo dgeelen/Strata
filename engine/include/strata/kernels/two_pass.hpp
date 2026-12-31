@@ -25,6 +25,22 @@ size_t native_dense_two_pass_scratch_bytes(int64_t T, int64_t N, int64_t K) noex
 bool native_dense_two_pass(int ggml_type, const void* W, int64_t N, int64_t K, const uint16_t* X, int64_t ldx, float* Y, int64_t T, void* scratch,
                            size_t scratch_bytes, void* stream, bool x_bf16);
 
+/// native_dense_two_pass's second half, for a caller that makes its activations int8 itself (prefill/hc_write_i8.hpp) and so has no look at all of them first.
+/// The columns are then evened out by what the caller expects their size to be.
+///
+/// How many tokens a wave of the dot loop takes for such a call, on which the order of the codes depends.
+int two_pass_wave(int64_t T, int64_t N);
+/// ratio[k] = |input_scale[k]| over the largest weight of W's column k (at least a 1,024th of the largest of all).  `input_scale`: what the caller multiplies activation k by.
+/// W, N, K and the scratch as for native_dense_two_pass with one token.  Worth keeping: it depends on the model alone.  False: not covered, nothing launched.
+bool two_pass_ratio(int ggml_type, const void* W, int64_t N, int64_t K, const float* input_scale, float* ratio, void* scratch, size_t scratch_bytes, void* stream);
+/// From factors[0..K) = the expected size of every activation column over that of its weights (two_pass_ratio's, times the activations' size before input_scale) makes
+/// factors[0..K) = its root, which W's columns are multiplied by, and factors[K..2K) = 1 / that, for the activations; no factor less than a 32nd of the largest.
+void two_pass_even(float* factors, int64_t K, void* stream);
+/// Y = X W^T for X[t, k] = codes[...] * scales[t] / factors[K + k].  Token t's values 16 i to 16 i + 15 are the 16 bytes at ((t / wave * K / 16 + i) * wave + t % wave) * 16.
+/// Coverage and scratch as for native_dense_two_pass, codes and factors aligned to 16 bytes.  False: not covered, nothing launched.
+bool native_dense_two_pass_codes(int ggml_type, const void* W, int64_t N, int64_t K, const int8_t* codes, const float* scales, int wave, const float* factors, float* Y,
+                                 int64_t T, void* scratch, size_t scratch_bytes, void* stream);
+
 /// The last two steps of a hyper-connection read in one: the gates Y = X W^T (native_dense_two_pass's product with N = 4 n_embd and K = 256), and
 /// mixed[t, d] = the mean over the four branches c of R[t, c, d] * rs[t, c] * w_norm[c, d] * sigmoid(Y[t, c, d]), the same bits as the two apart
 /// (but a gate under -87.3 gives 0, not a denormal).  The gates never go to memory, which for them alone is 4 n_embd floats a token, written and read.

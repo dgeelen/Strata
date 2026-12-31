@@ -175,6 +175,7 @@ bool ple_batch_enabled() {
 }
 }  // namespace
 #include "strata/core/defaults_026.hpp"
+#include "strata/prefill/hc_write_i8.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/kva.hpp"   // STRATA_KVA: the optional approximate-prefill plan (research, off by default)
 
@@ -1388,6 +1389,12 @@ inline bool hc_dp4a() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HC_DP4A"); return e != nullptr && std::atoi(e) != 0; }();
     return v;
 }
+// STRATA_HC_WRITE_I8=1 (opt-in, read once; with STRATA_HC_DP4A, STRATA_TWO_PASS and STRATA_PF_FUSE_INJECT=1): a half-layer's end leaves the next hyper-connection
+// read's input in int8 (hc_write_i8.hpp), so the down projection need not read it back to quantize it.  CUDA only.
+inline bool hc_write_i8() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_HC_WRITE_I8"); return e != nullptr && std::atoi(e) != 0; }();
+    return v;
+}
 // CUDA: the fused read only on chunks of 33+ tokens - below that cuBLAS's up GEMM takes another kernel, rounding-level
 // apart, so short chunks keep the default pair
 inline int64_t hc_upmix_min_t() {
@@ -2172,6 +2179,34 @@ struct Prefill::Impl {
     uint8_t* fr_rec = nullptr;
     void* fr_scr = nullptr;
     int64_t fr_xq_rows = 0;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    // STRATA_HC_WRITE_I8: two_pass_ratio's D floats for the down projection of every half-layer, each made once, at its first use, and behind them the 2 D factors of the read to come.
+    float* hc_ratios = nullptr;
+    std::vector<char> hc_ratios_made;
+    bool hc_ratios_failed = false;
+    // null: write BF16 instead
+    const float* hc_down_factors(int64_t layer, int half, const core::WeightRef* wd, const float* norm, const float* state, const float* scales, int64_t tokens) {
+        if (hc_ratios_failed) return nullptr;
+        const size_t one = (size_t) D, halves = 2 * (size_t) g->n_layers, at = 2 * (size_t) layer + (size_t) half;
+        if (hc_ratios == nullptr) {
+            const size_t bytes = (halves + 2) * one * sizeof(float);
+            if (cudaMalloc((void**) &hc_ratios, bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                hc_ratios = nullptr;
+                hc_ratios_failed = true;
+                std::fprintf(stderr, "prefill: STRATA_HC_WRITE_I8=1: no VRAM for its %.1f MiB of factors, so it stays off\n", (double) bytes / 1048576.0);
+                return nullptr;
+            }
+            hc_ratios_made.assign(halves, 0);
+        }
+        float *const ratio = hc_ratios + at * one, *const f = hc_ratios + halves * one;
+        if (!hc_ratios_made[at]) {
+            if (!gemm.codes_ratio(wd->hc_type, wd->hc_q8, wd->ne1, wd->ne0, norm, ratio)) return nullptr;
+            hc_ratios_made[at] = 1;
+        }
+        return hc_state_factors(state, scales, ratio, tokens, f, cs) ? f : nullptr;
+    }
+#endif
     // OWN-I8 (STRATA_EXPERT_I8=1, native_expert_i8): kI8RecBytes of device memory - the group tables of one launch (blob pointers, row bounds, the
     // group count); the layer's tokens as q8_1 rows live in fr_xq (the same rows the few-row path quantizes), its scratch is the group's GU rows
     uint8_t* i8_rec = nullptr;
@@ -2472,6 +2507,9 @@ void Prefill::release() {
     }
     if (impl_->p2p_ev) cudaEventDestroy(impl_->p2p_ev);
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    if (impl_->hc_ratios) cudaFree(impl_->hc_ratios);
+#endif
     if (impl_->fr_xq) cudaFree(impl_->fr_xq);
     if (impl_->fr_rec) cudaFree(impl_->fr_rec);
     if (impl_->fr_scr) cudaFree(impl_->fr_scr);
@@ -5375,6 +5413,14 @@ void router_i8_say(bool ran, int64_t T) {   // once for each outcome
     if (!ran && T >= Gemm::kBf16I8MinTokens && !said_declined.exchange(true))
         std::fprintf(stderr, "prefill: STRATA_ROUTER_I8=1: a call of %lld tokens could not run on the int8 kernels and took the BF16 product\n", (long long) T);
 }
+void hc_write_i8_say(bool ran, int64_t T) {   // once for each outcome; short chunks are left to BF16 on purpose
+    static std::atomic<bool> said_ran{false}, said_declined{false};
+    if (ran && !said_ran.exchange(true))
+        std::fprintf(stderr, "prefill: hyper-connection writes leave int8 rows for the next read (STRATA_HC_WRITE_I8=1)\n");
+    if (!ran && T >= 128 && !said_declined.exchange(true))
+        std::fprintf(stderr, "prefill: STRATA_HC_WRITE_I8=1: a write for a chunk of %lld tokens left BF16 rows. It needs STRATA_HC_DP4A=1, STRATA_TWO_PASS, STRATA_PF_FUSE_INJECT=1 and room for its factors, and does not work with "
+                             "layer-major prompts, control vectors, STRATA_PF_R16 or experts' rows in FP16\n", (long long) T);
+}
 // STRATA_HC_DP4A=1: the hyper-connection read takes the int8 route only with STRATA_HC_Q8's copies to read, without
 // STRATA_PREFILL_BF16X2's low-order second operand (which asks for more precision than int8 activations keep), and without the
 // padded down kernels (STRATA_PF_HCDOWN, STRATA_HCD_EXACT): those read BF16 rows and would take the down projection instead.
@@ -6889,6 +6935,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         host_setup_ms += ms_since(tsetup);
         bool normed = false;   // F-2: the previous half's write already normed R for this half (grs, xn16)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        HcCodes xn_codes{};    // STRATA_HC_WRITE_I8: that write left int8 rows in xn16's memory, not BF16 ones; `codes` null: it did not
+        const float* xn_factors = nullptr;
+#endif
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER && !defined(STRATA_USE_HIP)
         cuda_provider::ScheduleScope schedule_scope(T>=2048 && T<=32768 && N==2048 && K==8 ? m.schedule : operations::PrefillSchedule{});
 #endif
@@ -7246,6 +7296,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     xn_fp8_ready = false;
 #endif
                 }
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                if (gr_unfused() || !normed) xn_codes = {};   // the rows were just written again, in BF16
+#endif
                 normed = false;
                 m.gemm.invalidate_x_cache();   // New HC read (m.xn16 / m.lo16): invalidate any prior half's quantized X cache
                 pt.mark(kPfHcDown, cs);   // STRATA_PREFILL_TIMING: the hyper-connection read's parts on their own lines (norm stays on "hc read")
@@ -7266,6 +7319,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // Safe fallback if prequant GEMM unexpectedly declined: re-norm R16 into xn16.
                         gr_norm_rs_r16(m.R16, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, ldx, xf16);
                     }
+                }
+#endif
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                if (xn_codes.codes != nullptr) {
+                    const bool ct = g_cold.begin();
+                    if (!hc_i8 || !m.gemm.native_codes(wd->hc_type, wd->hc_q8, xn_codes.codes, xn_codes.scales, xn_codes.wave, xn_factors, m.lo, T, wd->ne1, wd->ne0)) {
+                        err = "prefill: STRATA_HC_WRITE_I8 left int8 rows that " + sd + " could not be multiplied with";
+                        return false;
+                    }
+                    if (ct) g_cold.end("native_codes", sd, T, wd->ne1, wd->ne0);
+                    xn_codes = {};
+                    hdown = true;
                 }
 #endif
                 if (!hdown && wd->q8_scale == nullptr && ldx != D && !pf_hcdown()) {   // not with STRATA_HC_REQ8's int8 rows   // STRATA_HCD_EXACT: the exact-order down kernel when hipBLASLt would take 1176 / 1177
@@ -11336,6 +11401,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gr_write_cvec_norm_rs(m.R, m.bo, inj_cur, HC, cv_dir + l * N, cv_s + l, cv_on,
                                           strata::kernels::cvec().mode, (const float*) wnn->data, EPS, m.grs, m.xn16,
                                           T, m.cs, m.xn16_lo, ldx, xf16);
+                    if (hc_write_i8()) hc_write_i8_say(false, T);
                     normed = true;
                 } else if (wnn) {
                     bool wrote = false;
@@ -11353,7 +11419,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
 #endif
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-                    if (r16_live) {
+                    // m.xn16 holds two bytes a value, so the int8 rows, a last wave's empty places and the scales fit in it
+                    if (hc_write_i8() && win && wdn && wdn->hc_q8 && wdn->ne0 == D && wdn->ne1 == LR && hc_dp4a() && pf_fuse_inject_mode() == 1 && ldx == D && !use_r16 && !r16_live &&
+                        !(half == 1 && moe_combine_deferred && moe_combine_dm16)) {
+                        const int wave = m.gemm.codes_wave(T, LR, D);
+                        const size_t bytes = wave > 0 ? hc_codes_bytes(T, wave, D) : 0;
+                        const float* const f = wave > 0 && bytes + (size_t) T * sizeof(float) <= (size_t) T * D * sizeof(uint16_t)
+                                                   ? m.hc_down_factors(nl, half == 0 ? 1 : 0, wdn, (const float*) wnn->data, m.R, m.grs, T) : nullptr;
+                        const HcCodes to{reinterpret_cast<int8_t*>(m.xn16), reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(m.xn16) + bytes), wave};
+                        const bool combine = half == 1 && moe_combine_deferred;
+                        if (f != nullptr && gr_write_norm_rs_inject_i8(m.R, combine ? nullptr : m.bo, m.Dm, m.slot_dev, m.w, m.shared, m.sg, inj_cur, HC, (const float*) wnn->data,
+                                                                       (const uint16_t*) win->data, f + D, EPS, m.grs, to, inj_alt, T, m.cs)) {
+                            std::swap(inj_cur, inj_alt);
+                            inj_ready = wrote = true;
+                            xn_codes = to;
+                            xn_factors = f;
+                        }
+                    }
+                    if (hc_write_i8()) hc_write_i8_say(wrote, T);
+                    if (wrote) {
+                    } else if (r16_live) {
                         const bool want_xnfp8 = xn_fp8_fits && win != nullptr && ldx == D && !m.xn16_lo && !xf16 &&
                                                 pf_fuse_inject_mode() == 1;
                         if (half == 1 && moe_combine_deferred) {
@@ -14548,6 +14633,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (!wn || !wd || !wu || !wi) return false;
                     const bool hc_i8 = hc_dp4a();   // STRATA_HC_DP4A: down / up from their copies on the int8 kernel
                     if (hc_i8 && !hc_dp4a_ready(wd, wu, m.xn16_lo || m.lo16_lo, v.name(sd.c_str()), err)) return false;
+                    if (hc_write_i8()) hc_write_i8_say(false, T);
                     // STRATA_HC_Q8 without a bf16 copy (0.2.2's run_impl): this path's GEMMs read bf16, so the matrices
                     // are dequantized per half
                     core::WeightRef wd_q8, wu_q8;

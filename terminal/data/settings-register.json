@@ -27706,6 +27706,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HC_WRITE_I8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 1391,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "opt-in, CUDA only: the write at a half-layer's end leaves the next hyper-connection read's input in int8, in the order the down projection's dot loop reads, instead of in BF16. Needs STRATA_HC_DP4A=1, STRATA_TWO_PASS=1 or 2 and STRATA_PF_FUSE_INJECT=1; chunks of 128 tokens or more, Q8_0 / Q5_K / IQ4_XS copies, 2.6 MiB of VRAM for a model of 40 layers. Not bit-identical: the columns are evened out by factors from the state one half-layer earlier, not by a search of the rows themselves.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HEAD_ALIAS_TEST_MOVE",
    "backends": [
     "cuda-hip"

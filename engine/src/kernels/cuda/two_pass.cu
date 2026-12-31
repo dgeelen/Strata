@@ -117,6 +117,25 @@ __global__ void tp_even_kernel(float* __restrict__ up, int nb) {
     }
 }
 
+__global__ void tp_ones_kernel(float* __restrict__ v) { v[blockIdx.x * TP_BLOCK + threadIdx.x] = 1.0f; }
+
+// ratio[k] = |input[k]| over the largest weight of column k, which is taken for at least a 1,024th of the largest of all.  A CUDA block takes 256 columns of unpacked
+// weights; it runs once a matrix, so nothing here is made fast.
+__global__ void tp_ratio_kernel(const int4* __restrict__ w, const float* __restrict__ ws, int nb, int tiles, const float* __restrict__ input, float* __restrict__ ratio) {
+    const int b = blockIdx.x, c = threadIdx.x;
+    float top = 0.0f, most = 0.0f;
+    for (int g = 0; g < tiles; ++g) {
+        const int8_t* const p = (const int8_t*) (w + ((size_t) (g * nb + b) * TP_PIECES + (c >> 4)) * TP_ROWS) + (c & 15);
+        for (int r = 0; r < TP_ROWS; ++r) {
+            const float s = ws[g * TP_ROWS + r];
+            top = fmaxf(top, fabsf((float) p[16 * r]) * s);
+            most = fmaxf(most, 127.0f * s);   // a row's largest weight is its code 127
+        }
+    }
+    top = fmaxf(top, most * (1.0f / 1024.0f));
+    ratio[TP_BLOCK * b + c] = top > 0.0f ? fabsf(input[TP_BLOCK * b + c]) / top : 0.0f;
+}
+
 // A lane takes 32 values, 8 lanes a block of 256.  A CUDA block holds whole rows, whose lanes find the row's largest value together: `rows` neighbouring ones.
 // `branch` 0: 128 neighbouring rows make a tile.  Otherwise a tile is 32 neighbouring rows of each of four branches, which are `branch` rows apart.
 // A lane's columns are the same in all of its rows, so it holds their multipliers in registers: they are 128 bytes, and a row's weights 34 or fewer.
@@ -380,17 +399,37 @@ void tp_activations(const uint16_t* X, int64_t ldx, int64_t K, int64_t T, float*
     tp_activations_kernel<BF16, TOKENS><<<nb > 16 ? tp_blocks(T, 6) : (unsigned) std::min<int64_t>(T, 65535), nb * 32, 0, s>>>(X, ldx, nb, columns + K, out, scale, (int) T);
 }
 
+void tp_weights_any(int type, const void* W, int64_t N, int64_t K, const float* up, int4* out, float* scale, cudaStream_t s) {
+    if (type == 8) tp_weights<8>(W, N, K, up, out, scale, s);
+    else if (type == 13) tp_weights<13>(W, N, K, up, out, scale, s);
+    else tp_weights<23>(W, N, K, up, out, scale, s);
+}
+template <int TOKENS>
+void tp_dot(const int4* w, const float* ws, const int4* a, const float* as, float* Y, int64_t T, int64_t N, int64_t K, cudaStream_t s) {
+    constexpr int kTokens = TOKENS * TP_WAVES;
+    tp_dot_kernel<TOKENS><<<dim3((unsigned) ((T + kTokens - 1) / kTokens), (unsigned) (N / TP_ROWS)), TP_WAVES * 32, 0, s>>>(w, ws, a, as, Y, N, (int) (K / TP_BLOCK), (int) T);
+}
 template <int TOKENS>
 void tp_dense(int type, const void* W, int64_t N, int64_t K, const uint16_t* X, int64_t ldx, float* Y, int64_t T, const TpDense& at, char* base, cudaStream_t s, bool x_bf16) {
     int4 *const w = (int4*) (base + at.weights), *const a = (int4*) (base + at.activations);
     float *const ws = (float*) (base + at.weight_scales), *const as = (float*) (base + at.activation_scales), *const columns = (float*) (base + at.columns);
     if (x_bf16) tp_activations<true, TOKENS>(X, ldx, K, T, columns, a, as, s);
     else tp_activations<false, TOKENS>(X, ldx, K, T, columns, a, as, s);
-    if (type == 8) tp_weights<8>(W, N, K, columns, w, ws, s);
-    else if (type == 13) tp_weights<13>(W, N, K, columns, w, ws, s);
-    else tp_weights<23>(W, N, K, columns, w, ws, s);
-    constexpr int kTokens = TOKENS * TP_WAVES;
-    tp_dot_kernel<TOKENS><<<dim3((unsigned) ((T + kTokens - 1) / kTokens), (unsigned) (N / TP_ROWS)), TP_WAVES * 32, 0, s>>>(w, ws, a, as, Y, N, (int) (K / TP_BLOCK), (int) T);
+    tp_weights_any(type, W, N, K, columns, w, ws, s);
+    tp_dot<TOKENS>(w, ws, a, as, Y, T, N, K, s);
+}
+
+// what every product here needs of its weights, its size and its scratch
+bool tp_covers(int type, const void* W, int64_t N, int64_t K, int64_t T, const void* scratch) {
+    if ((type != 8 && type != 13 && type != 23) || T <= 0 || T > INT32_MAX / 2 || N <= 0 || K <= 0 || N % TP_ROWS || K % TP_BLOCK) return false;
+    if (N / TP_ROWS > 65535 || K / TP_BLOCK > TP_MAX_BLOCKS) return false;   // a grid's limit, and a CUDA block's: 32 lanes for every 256 inputs
+    return (((uintptr_t) W | (uintptr_t) scratch) & 15u) == 0;
+}
+void tp_check(const char* what) {
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
 }
 
 // ---- experts ----
@@ -705,9 +744,7 @@ size_t native_dense_two_pass_scratch_bytes(int64_t T, int64_t N, int64_t K) noex
 
 bool native_dense_two_pass(int ggml_type, const void* W, int64_t N, int64_t K, const uint16_t* X, int64_t ldx, float* Y, int64_t T, void* scratch, size_t scratch_bytes,
                            void* stream, bool x_bf16) {
-    if ((ggml_type != 8 && ggml_type != 13 && ggml_type != 23) || T <= 0 || T > INT32_MAX / 2 || N <= 0 || K <= 0 || N % TP_ROWS || K % TP_BLOCK || ldx < K) return false;
-    if (N / TP_ROWS > 65535 || K / TP_BLOCK > TP_MAX_BLOCKS) return false;   // a grid's limit, and a CUDA block's: 32 lanes for every 256 inputs
-    if ((((uintptr_t) X | (uintptr_t) (ldx * 2) | (uintptr_t) W | (uintptr_t) scratch) & 15u) != 0) return false;
+    if (!tp_covers(ggml_type, W, N, K, T, scratch) || ldx < K || (((uintptr_t) X | (uintptr_t) (ldx * 2)) & 15u) != 0) return false;
     const TpDense at(T, N, K);
     if (at.bytes > scratch_bytes) return false;
     const cudaStream_t s = (cudaStream_t) stream;
@@ -718,10 +755,52 @@ bool native_dense_two_pass(int ggml_type, const void* W, int64_t N, int64_t K, c
         case 28: tp_dense<28>(ggml_type, W, N, K, X, ldx, Y, T, at, base, s, x_bf16); break;
         default: tp_dense<20>(ggml_type, W, N, K, X, ldx, Y, T, at, base, s, x_bf16);
     }
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
-        std::fprintf(stderr, "native_dense_two_pass: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+    tp_check("native_dense_two_pass");
+    return true;
+}
+
+int two_pass_wave(int64_t T, int64_t N) { return two_pass_tokens(T, N, tp_processors()); }
+
+bool two_pass_ratio(int ggml_type, const void* W, int64_t N, int64_t K, const float* input_scale, float* ratio, void* scratch, size_t scratch_bytes, void* stream) {
+    if (!tp_covers(ggml_type, W, N, K, 1, scratch)) return false;
+    const TpDense at(1, N, K);
+    if (at.bytes > scratch_bytes) return false;
+    const cudaStream_t s = (cudaStream_t) stream;
+    char* const base = (char*) scratch;
+    int4* const w = (int4*) (base + at.weights);
+    float *const ws = (float*) (base + at.weight_scales), *const ones = (float*) (base + at.columns);
+    const int nb = (int) (K / TP_BLOCK);
+    tp_ones_kernel<<<nb, TP_BLOCK, 0, s>>>(ones);
+    tp_weights_any(ggml_type, W, N, K, ones, w, ws, s);
+    tp_ratio_kernel<<<nb, TP_BLOCK, 0, s>>>(w, ws, nb, (int) (N / TP_ROWS), input_scale, ratio);
+    tp_check("two_pass_ratio");
+    return true;
+}
+
+void two_pass_even(float* factors, int64_t K, void* stream) {
+    tp_even_kernel<<<1, TP_BLOCK, 0, (cudaStream_t) stream>>>(factors, (int) (K / TP_BLOCK));
+    tp_check("two_pass_even");
+}
+
+bool native_dense_two_pass_codes(int ggml_type, const void* W, int64_t N, int64_t K, const int8_t* codes, const float* scales, int wave, const float* factors, float* Y,
+                                 int64_t T, void* scratch, size_t scratch_bytes, void* stream) {
+    if (!tp_covers(ggml_type, W, N, K, T, scratch) || (((uintptr_t) codes | (uintptr_t) factors) & 15u) != 0) return false;
+    if (wave != 12 && wave != 16 && wave != 20 && wave != 28) return false;
+    const TpDense at(T, N, K);
+    if (at.bytes > scratch_bytes) return false;
+    const cudaStream_t s = (cudaStream_t) stream;
+    char* const base = (char*) scratch;
+    int4* const w = (int4*) (base + at.weights);
+    float* const ws = (float*) (base + at.weight_scales);
+    const int4* const a = (const int4*) codes;
+    tp_weights_any(ggml_type, W, N, K, factors, w, ws, s);
+    switch (wave) {
+        case 12: tp_dot<12>(w, ws, a, scales, Y, T, N, K, s); break;
+        case 16: tp_dot<16>(w, ws, a, scales, Y, T, N, K, s); break;
+        case 28: tp_dot<28>(w, ws, a, scales, Y, T, N, K, s); break;
+        default: tp_dot<20>(w, ws, a, scales, Y, T, N, K, s);
     }
+    tp_check("native_dense_two_pass_codes");
     return true;
 }
 
