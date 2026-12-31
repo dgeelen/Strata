@@ -38058,7 +38058,7 @@ int main(int argc, char** argv) {
             // max_t with the last prompt token) to the first window, which starts at merge_at (-1: the first window
             // holds the last prompt token alone).  Only where every window row is the same in any window: a batch
             // admission's first token, every expert of every stage in VRAM (the zero-doorbell graphs, no loan, no swap)
-            // and the serial loop with nothing else reading its windows
+            // and the serial loop with nothing else reading its windows.  STRATA_START_MERGE=2 does without the experts in VRAM
             int64_t merge_at = -1;
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
             // STRATA_START_MERGE: the same for a request of its own (no --batch), whose decode goes on from that window: the drafter reads the
@@ -38070,7 +38070,9 @@ int main(int argc, char** argv) {
 #endif
             auto merge_from = [&](int64_t a0, int64_t to) -> int64_t {
                 if (!solo_merge && (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe)) return -1;
-                if (hist_n > 0 && !pen_prompt) return -1;   // #4590: the merged window's prompt rows would join the reply-only penalty window
+                // #4590: a batch admission counts its penalties from the window's start, so the merged window's prompt rows would join the
+                // reply-only penalty window; a request of its own counts them from the prompt's end (pen_gen0)
+                if (hist_n > 0 && !pen_prompt && !solo_merge) return -1;
 #ifdef STRATA_Q4_LITE
                 if (to != n - 1 || to == turn_at || to == root_at || to == system_at || to == message_at || to == pin_at) return -1;
 #else
@@ -38078,12 +38080,14 @@ int main(int argc, char** argv) {
 #endif
                 if (!req_imgs.empty() || kvg.on || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;
                 if (::strata::program::RuntimeConfig::value("STRATA_LOGPOS") != nullptr) return -1;
+                // STRATA_START_MERGE=2: with experts in RAM as well, where a row's bits depend on the window it is in
+                const bool from_ram = solo_merge && strata::core::start_merge_from_ram_on();
                 if (host_res.empty() || !pending.empty() ||
-                    std::any_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; }))
+                    (!from_ram && std::any_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; })))
                     return -1;
                 int mt = strata::kernels::kVerifyMaxT;
                 for (int k = 0; k < n_pipe; ++k) {
-                    if (!stage_verifier(k).ar_live()) return -1;
+                    if (!from_ram && !stage_verifier(k).ar_live()) return -1;
                     mt = std::min(mt, stage_verifier(k).max_t());
                 }
                 if (batch_direct_slot)
@@ -38634,8 +38638,9 @@ int main(int argc, char** argv) {
             const int64_t rounds_at_start = rounds;
             for (int64_t i = 0; i < p; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
             // #4590: where the penalty window may start in `consumed` (see pen_prompt above): the end of the prompt without its
-            // last token, which joins the window as the fed-back head `x`.
-            size_t pen_gen0 = strata::kernels::penalty_window_from(consumed.size(), pen_prompt);
+            // last token, which joins the window as the fed-back head `x`.  In a merged first window `consumed` ends before that:
+            // penalty_rows then skips the prompt's tokens in the window.
+            size_t pen_gen0 = strata::kernels::penalty_window_from((size_t) (n - 1), pen_prompt);
             if (req_pen_from >= 0 && !pen_prompt) pen_gen0 = std::min<size_t>(pen_gen0, (size_t) req_pen_from);   // a continued request: its reply began earlier
             const char* finish = "length";
             // GEN hold=N:ID: on until ID is emitted; meanwhile the request's cap is min(max_new, N)

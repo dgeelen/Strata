@@ -10,7 +10,8 @@
 //   STRATA_START_COPY=1    host <-> device copies of saved chats run at link speed: several threads, pinned pieces, no zero fill
 //                          (STRATA_START_COPY_THREADS=N, 1..8, default 4)
 //   STRATA_START_SSD=1     a chat is read back from the SSD only when that is expected to be faster than reading the extra tokens again
-//   STRATA_START_MERGE=1   the last prompt tokens and the first answer token share one window
+//   STRATA_START_MERGE=1   the last prompt tokens and the first answer token share one window, while every expert is in VRAM
+//   STRATA_START_MERGE=2   the same with experts in RAM too: the last bits then depend on which experts the card holds, as in any such window
 //   STRATA_START_PRE=1     work that needs only the prompt's token ids starts at once: the n-gram rows of the first chunk, the lookup index
 //   STRATA_START_TIMING=1  one line per request: where the time to the first token went
 #include <array>
@@ -32,6 +33,10 @@ inline bool start_park_on() { static const bool on = start_switch("STRATA_START_
 inline bool start_copy_on() { static const bool on = start_switch("STRATA_START_COPY"); return on; }
 inline bool start_ssd_on() { static const bool on = start_switch("STRATA_START_SSD"); return on; }
 inline bool start_merge_on() { static const bool on = start_switch("STRATA_START_MERGE"); return on; }
+inline bool start_merge_from_ram_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_START_MERGE"); return v != nullptr && std::atoi(v) == 2; }();
+    return on;
+}
 inline bool start_pre_on() { static const bool on = start_switch("STRATA_START_PRE"); return on; }
 inline bool start_timing_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_START_TIMING"); return v != nullptr && v[0] != '\0' && v[0] != '0'; }();

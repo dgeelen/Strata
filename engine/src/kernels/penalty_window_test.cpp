@@ -5,6 +5,7 @@
 // old window: the last penalty_last_n tokens of prompt + reply.
 #include "strata/kernels/sampler.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -118,6 +119,20 @@ int main() {
         next.insert(next.end(), {900, 901, 902, 99});
         const std::vector<int32_t> r2 = row_after(next, {}, false);
         check(filled(r2) == 1 && r2[kH - 1] == 99, "turn 2 default: turn 1's reply tokens in the prompt are not counted");
+    }
+
+    // ---- a first window that also reads the prompt's last tokens: `tail` ends before the prompt does, so its length up to
+    // the penalty window's start is negative, and that many of the window's tokens are the prompt's and are not counted
+    {
+        const std::vector<int32_t> window = {60, 61, 62, 63, x};   // four prompt tokens before the last one
+        const int T = (int) window.size();
+        std::vector<int32_t> rows((size_t) (T + 2) * kH, -9);      // a guard row on either side
+        penalty_rows(nullptr, -(T - 1), window.data(), T, kH, rows.data() + kH);
+        const std::vector<int32_t> pick(rows.end() - 2 * kH, rows.end() - kH);
+        check(pick == row_after(ids, {}, false), "merged first window: the pick counts what it counts in a window of its own");
+        check(std::count(rows.begin() + kH, rows.end() - 2 * kH, -1) == (T - 1) * kH, "merged first window: the prompt's rows count nothing");
+        check(std::count(rows.begin(), rows.begin() + kH, -9) == kH && std::count(rows.end() - kH, rows.end(), -9) == kH,
+              "merged first window: nothing written outside the rows");
     }
 
     std::printf("penalty_window_test: %d checks passed\n", checks);

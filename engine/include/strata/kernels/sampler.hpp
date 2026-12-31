@@ -173,6 +173,8 @@ inline size_t penalty_window_from(size_t consumed_at_decode_start, bool counts_p
 // `tail` is what the state consumed before the window, `window[0]` the fed-back token and `window[1..]` the
 // drafts: row t is exactly the history plain decode counts when it picks the token after `window[t]`, so drafting
 // cannot change which tokens are penalised.  Row 0 alone is the single row the engine staged before 0.1.19.
+// `n_tail` may be as low as 1 - T: the window's first -n_tail tokens are then the prompt's (a first window that reads the
+// prompt's end too) and count in no row.  `tail` is not read then.
 inline void penalty_rows(const int32_t* tail, int64_t n_tail, const int32_t* window, int T, int h, int32_t* out) {
     for (int t = 0; t < T; ++t) {
         int32_t* row = out + (size_t) t * (size_t) h;
