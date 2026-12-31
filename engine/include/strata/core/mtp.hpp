@@ -147,6 +147,13 @@ public:
     void* experts_base() const { return experts_; }   ///< the bytes the room's slots are carved from
     bool experts_resident() const { return experts_ != nullptr && !experts_lent_; }
     bool experts_lend(std::string& err);      ///< snapshot to pinned host (the block stays in place)
+    /// For a caller that makes `experts_reclaim`'s copy itself: from where, to where and how much (bytes 0: they are not lent), and the word that it
+    /// has landed.  Until then a decode pass of this layer is refused, as after `experts_lend`.
+    struct ExpertsCopy { void* dst = nullptr; const void* src = nullptr; size_t bytes = 0; };
+    ExpertsCopy experts_copy_back() const {
+        return experts_lent_ ? ExpertsCopy{experts_, experts_host_, (size_t) experts_host_bytes_} : ExpertsCopy{};
+    }
+    void experts_returned() { experts_lent_ = false; }
     bool experts_reclaim(std::string& err);   ///< the snapshot back into the block, at the address it never left
 
     /// STRATA_MTP_EXPERTS_LEND: the same loan, with the experts at the end of the expert cache's allocation

@@ -100620,6 +100620,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_REFILL_BEHIND",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 25140,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "decode",
+   "note": "opt-in, CUDA, one GPU, no --batch, every expert in the RAM arena, --adapt-async 1: 1 copies the expert cache slots a prompt borrowed, and the draft layer's experts, back while the first answer windows run; until its copy has landed the CPU computes a lent slot's expert. Unset or 0: they are copied back before the answer starts.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_REFILL_BLOCKING",
    "backends": [
     "cuda-hip",

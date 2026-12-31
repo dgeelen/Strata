@@ -224,6 +224,7 @@ bool conversation_session_zero_prefix(SessionState& s, const ModelGeometry& g, i
 #include "strata/prefill/share_rules.hpp"
 #include "strata/platform/host_limits.hpp"
 #include "strata/program/mtp_experts_lend.hpp"
+#include "strata/core/loan_return.hpp"
 #include "strata/program/split_ring.hpp"
 #include "strata/program/batch_window_planner.hpp"
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
@@ -25488,9 +25489,71 @@ int main(int argc, char** argv) {
             astate = AState::CopyBack;
             for (int st = 0; st < (int) ahomes.size(); ++st) a_gap(st);
         };
+        // STRATA_REFILL_BEHIND=1 (one GPU, no --batch, every expert in the RAM arena, --adapt-async 1): the slots a prompt borrowed and the draft layer's experts come back
+        // while the first answer windows run (loan_return.hpp).  A lent slot's expert stays marked as not in VRAM, so the CPU computes it, until its copy
+        // has landed.  adapt_tick takes the landed ones over, once a window, and swaps nothing before the loan is over.  Whoever gives slots away or
+        // moves them calls adapt_quiesce or adapt_tick(true) first, which wait for all of it.  The blocking tier and STRATA_ADAPT_FETCH do not go through
+        // adapt_tick: they would give a lent expert a second slot.
+        const bool refill_behind_on = [&] {
+            const char* v = std::getenv("STRATA_REFILL_BEHIND");
+            if (v == nullptr || v[0] != '1') return false;
+            const char* off = !a_arena ? "the experts are not all in the RAM arena" : multi_gpu ? "several GPUs" : o.batch > 0 ? "--batch"
+                              : o.pipeline_windows > 0 ? "--pipeline-windows" : !ajob ? "it needs --adapt-async 1"
+                              : drive.d.fetch_admit > 0 ? "STRATA_ADAPT_FETCH"
+                              : strata::core::start_merge_on() && !strata::core::start_merge_from_ram_on()
+                                    ? "STRATA_START_MERGE=1 needs every expert in VRAM right after the prompt" : nullptr;
+            if (off != nullptr) std::fprintf(stderr, "strata serve: STRATA_REFILL_BEHIND=1 is not used in this run (%s)\n", off);
+            else std::fprintf(stderr, "strata serve: the experts lent to a prompt come back while the first answer windows run (STRATA_REFILL_BEHIND=1)\n");
+            return off == nullptr;
+        }();
+        static const bool verify_restore = [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_PP_VERIFY_RESTORE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        Clock::time_point loan_t0;
+        int64_t loan_slots = 0, loan_bad = 0;
+        bool loan_draft = false;   // the draft layer's experts are among what comes back, and nobody has waited for them yet
+        strata::core::LoanReturn loan_back;   // (after everything its thread copies from and to, so it goes first)
+        auto loan_mtp_back = [&](std::string& e) -> bool {   // before the draft layer computes anything
+            if (!loan_draft) return true;
+            if (!loan_back.wait_first(e)) return false;
+            loan_draft = false;
+            mtp.experts_returned();
+            return !verify_restore || mtp.experts_verify(e);
+        };
+        auto loan_take = [&](bool wait, std::string& e) -> bool {   // at a point where nothing on the device reads a slot
+            if (!loan_back.active()) return true;
+            bool any = false;
+            std::vector<uint8_t> got;
+            const bool ok = loan_back.take(wait, [&](const strata::core::LoanReturn::Copy& c) {
+                host_res[(size_t) c.tag] = c.slot;
+                srcp->release(c.tag / g.n_expert, c.tag % g.n_expert);
+                any = true;
+                if (verify_restore) {
+                    got.resize(c.bytes);
+                    loan_bad += cudaMemcpy(got.data(), c.dst, c.bytes, cudaMemcpyDeviceToHost) != cudaSuccess || std::memcmp(got.data(), c.src, c.bytes) != 0;
+                }
+            }, e);
+            if (any) res_upload();
+            if (ok && !loan_back.active()) {
+                if (!loan_mtp_back(e)) return false;
+                if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr)
+                    std::fprintf(stderr, "strata trace: %lld lent slots were back %.1f ms after the prompt\n", (long long) loan_slots,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - loan_t0).count());
+                if (verify_restore) std::fprintf(stderr, "strata pp-pool verify: checked %lld lent slots -> %lld mismatches\n", (long long) loan_slots, (long long) loan_bad);
+                if (loan_bad > 0) { e = "STRATA_PP_VERIFY_RESTORE: " + std::to_string(loan_bad) + " corrupted lent slots"; return false; }
+            }
+            return ok;
+        };
         // between windows: `drain` finishes the round in flight and starts none; `count` false (the pipelined loop
         // between verdicts) moves it on without counting a window.  False when a copy failed.
         auto adapt_tick = [&](bool drain, bool count = true) -> bool {
+            if (loan_back.active()) {
+                std::string e;
+                if (!loan_take(drain, e)) { std::fprintf(stderr, "strata serve: %s\n", e.c_str()); return false; }
+                if (loan_back.active()) return true;
+            }
+            if (a_err.load()) return false;   // adapt_quiesce failed: a lent slot may not be back
             if (!ajob) return true;
             if (!drain && count) ++a_win;   // one tick per window
             const bool pl = (bool) a_pl_idle;
@@ -35649,10 +35712,6 @@ int main(int argc, char** argv) {
                 }
                 return true;
             };
-            static const bool verify_restore = [] {
-                const char* v = ::strata::program::RuntimeConfig::value("STRATA_PP_VERIFY_RESTORE");
-                return v != nullptr && std::atoi(v) != 0;
-            }();
             auto refill_wait = [&](PfPart& p, std::string& e) -> bool {
                 const strata::core::OnDevice on(p.dev);
                 if (!p.cache->sync_queued(e)) return false;
@@ -35758,8 +35817,51 @@ int main(int argc, char** argv) {
             // waited for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
             // STRATA_REFILL_SERIAL=1: stage after stage, as 0.1.30/0.1.31.
             static const bool refill_serial = ::strata::program::RuntimeConfig::value("STRATA_REFILL_SERIAL") != nullptr;
+            // STRATA_REFILL_BEHIND: the same copies, begun here and taken over by the windows' adapt_tick.  The slots an answer used most go first.
+            auto refill_behind = [&](PfPart& p, std::string& e) -> bool {
+                if (!p.sp->idle(e) || !p.cache->scrub_loan_boundary(p.first_now, e) || !p.cache->sync_queued(e)) return false;
+                using Copy = strata::core::LoanReturn::Copy;
+                std::vector<Copy> copies;
+                copies.reserve(p.lent.size());
+                const auto& lay = strata::kernels::cpu::expert_layout();
+                for (const auto& [i, slot] : p.lent) {
+                    const int64_t l = i / g.n_expert, ex = i % g.n_expert;
+                    nib::guard_raw(l, "the lent slots' copy back (refill_behind)");
+#if defined(STRATA_Q4_LITE)
+                    if (!p.cache->slot_mapped(slot)) { e = "a lent slot has no memory behind it"; return false; }
+#endif
+#if defined(STRATA_HAVE_Q4S)
+                    const size_t bytes = (size_t) lay.blob_bytes(l, ex);
+#else
+                    const size_t bytes = (size_t) lay.blob_bytes(l);
+#endif
+                    copies.push_back({p.cache->device_slot(slot), arena_src.blob_at(l, ex), bytes, (size_t) p.cache->slot_capacity(slot), i, slot});
+                }
+                if (const auto& u = drive.d.usage; !u.empty())
+                    std::stable_sort(copies.begin(), copies.end(), [&](const Copy& a, const Copy& b) { return u[(size_t) a.tag] > u[(size_t) b.tag]; });
+                Copy draft;
+                if (mtp_annex) {
+                    const auto c = mtp.experts_copy_back();
+                    draft.dst = c.dst; draft.src = c.src; draft.bytes = draft.room = c.bytes;
+                }
+                loan_slots = (int64_t) copies.size();
+                loan_bad = 0;
+                loan_draft = draft.bytes > 0;
+                loan_t0 = Clock::now();
+                const strata::core::OnDevice on(p.dev);
+                if (!loan_back.begin(draft, std::move(copies), [] { strata::platform::name_this_thread("strata-loan"); strata::aux_cpus::pin_current_thread(); }, e))
+                    return false;
+                p.sp->reset_borrow_tracking();
+                p.lent.clear();
+                p.lent_chunk = 0;
+                return true;
+            };
             auto refill = [&](std::string& e) -> bool {
                 const auto t_rf = Clock::now();
+                if (loan_back.active()) return true;   // under way since an earlier part of this prompt
+                if (refill_behind_on && !pipe && pf_parts.size() == 1 && pf_parts[0].sp != nullptr && pf_parts[0].cache == &xcache &&
+                    pf_parts[0].first_now >= 0 && !pf_parts[0].lent.empty())
+                    return refill_behind(pf_parts[0], e);
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
@@ -35823,6 +35925,7 @@ int main(int argc, char** argv) {
                 seg_lend = 0;
                 itl_lent_capped = false;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
+                if (!loan_take(true, e)) return false;                 // STRATA_REFILL_BEHIND: the last loan of this prompt, if it is not back yet
                 if (!pending.empty()) adapt_quiesce();                 // zero-stall safety: never lend slots while async promo copies are in flight
                 const auto t_ln = Clock::now();
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
@@ -38150,7 +38253,7 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     return 1;
                 }
-                if (win) merge_at = merge_from(at, to);   // (after the refill: the loans are back)
+                if (win) merge_at = merge_from(at, to);   // (after the refill: the loans are back, or with STRATA_REFILL_BEHIND on their way)
                 const int64_t read_to = merge_at >= 0 ? merge_at : to;   // (merge_at > at: the part's windows before it)
                 const auto tsp = Clock::now();
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
@@ -41791,6 +41894,11 @@ int main(int argc, char** argv) {
                     }
                 }
                 std::fflush(stdout);
+                if (!loan_mtp_back(err)) {   // STRATA_REFILL_BEHIND: every draft below reads the draft layer's experts
+                    if (adapt_thr.joinable()) adapt_thr.join();
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                }
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                 const Clock::time_point tw2 = Clock::now();
@@ -43209,6 +43317,7 @@ int main(int argc, char** argv) {
                              tot.overflow ? " - OVERFLOW (too few resident cells)" : "");
             }
         }
+        if (!adapt_tick(true)) std::fprintf(stderr, "strata serve: an adaptive refill failed at the end\n");   // the profile counts what is in VRAM
         save_profile("exit");   // #477: QUIT, or the server closed stdin
         // --conversation-spill-persist: a graceful stop writes what the SSD tier lacks - the evictions still queued, the live
         // conversation, then the parked ones - so a restart finds them.  Bounded: the server waits ENGINE_QUIT_WAIT_S (20 s)
