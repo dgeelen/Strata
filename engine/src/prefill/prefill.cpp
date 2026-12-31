@@ -2099,6 +2099,7 @@ struct Prefill::Impl {
     float* attn_scratch = nullptr;
     int64_t attn_batch = 32, cap = 0;
     // MoE
+    size_t GU_bytes = 0;   // GU as allocated: for the layout's largest chunk, which this one may be shorter than
     float *logits = nullptr, *w = nullptr, *GU = nullptr, *Dm = nullptr, *sgate = nullptr, *sup = nullptr,
           *shared = nullptr, *sg = nullptr;
     int32_t *ids = nullptr, *slot_dev = nullptr, *src_dev = nullptr;
@@ -3881,6 +3882,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         const size_t Tf = (size_t) strata::prefill::fp16_buf_tokens((int64_t) T, fz, stream_all_min());   // (the tail below the floor in a fused layout: fp16_rows_rule.hpp)
         m.Xs = fp16_bufs(mp) ? c.take<uint16_t>(Tf * K * N, ok) : nullptr;
         m.GU = c.take<float>(mb.gu, ok);
+        m.GU_bytes = mb.gu * sizeof(float);
         m.Hh = fp16_bufs(mp) ? c.take<uint16_t>(Tf * K * kFF, ok) : nullptr;
         m.Dm = c.take<float>(T * K * N, ok);
         m.sgate = c.take<float>(T * kFF, ok); m.sup = c.take<float>(T * kFF, ok); m.sh_h = c.take<uint16_t>(T * kFF, ok);
@@ -10564,11 +10566,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                             }
                             if (i8_l) {
-                                // OWN-I8 (i8_group.hpp): the open group's experts [g8.first, g8.n) run here as one launch pair on native_expert_i8, each read
+                                // OWN-I8 (i8_group.hpp): the open group's experts [g8.first, g8.n) run here on native_expert_i8 or in two passes, each read
                                 // where it is (a flush in the middle of a group, for a skipped ring entry, runs the experts it holds so far as a group of
                                 // their own).  Their rows are contiguous: bounds relative to the first row go up with the blob pointers; the rows' tokens are
                                 // src_dev from there, the rows' places in Dm are the identity from there; H as q8_1 lives in the group's own rows of GU
-                                // (the rows of an MMQ gate/up output, unused here: 5,120 bytes a row against the 720 + a few bytes of H that this needs)
+                                // (the rows of an MMQ gate/up output, unused here: 5,120 bytes a row against the 720 + a few bytes of H that this needs); two passes take all of GU,
+                                // in which nothing else is live while the experts run
                                 int64_t i8_nr = 0;
                                 int i8_ne = 0;
                                 pt.mark(kPfGemmGU, cs);
@@ -10580,7 +10583,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                  // "gemm gate/up" 2,753 ms at 2,047 tokens against MMQ's 1,201 ms; MMQ uploads nothing per group).  Same bytes.
                                                                  [&](const void* h, size_t bytes) { return strata::kernels::native_expert_i8_put_record(m.i8_rec, h, bytes, m.cs); },
                                                                  m.i8_rec, m.ids_identity, m.src_dev, m.fr_xq, m.GU, kFF2, m.Dm, N, m.cs, &i8_nr, &i8_ne,
-                                                                 i8_few, (size_t) rows_local * (size_t) kFF2 * sizeof(float), two_pass_experts())) {
+                                                                 i8_few, m.GU_bytes, two_pass_experts())) {
                                     std::fprintf(stderr, "prefill: int8 experts: the group's record could not be made (%lld rows, %d experts)\n", (long long) i8_nr, i8_ne);
                                     std::exit(1);   // (flush cannot return an error: as the gather's own failure path, the engine stops)
                                 }

@@ -61,6 +61,7 @@ bool native_expert_two_pass(const NativeExpertLayout& L, const unsigned long lon
 
 #else   // CUDA only: the prompt path that all backends share keeps its other kernels
 inline constexpr bool kTwoPassBuilt = false;
+inline size_t native_expert_two_pass_scratch_bytes(const NativeExpertLayout&, int64_t, int64_t) noexcept { return SIZE_MAX; }
 inline bool native_expert_two_pass(const NativeExpertLayout&, const unsigned long long*, const int32_t*, const int32_t*, const int32_t*, const int32_t*, int64_t, int64_t,
                                    const void*, void*, size_t, float*, void*) {
     return false;
