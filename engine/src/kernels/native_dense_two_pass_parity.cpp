@@ -284,6 +284,8 @@ int main() {
         check(random_case(f, 600, 256, 1024, 1024, true, rng, 1.0f), kLimit, "uneven columns", s);
     }
     check(random_case(kQ8, 40, 256, 8192, 8192, true, rng), kLimit, "hc_down", s);
+    // more tokens than the card takes CUDA blocks for at such a width, so that a block has to do several, and not all blocks as many
+    check(random_case(kQ8, 700, 256, 8192, 8192, true, rng), kLimit, "hc_down, many tokens", s);
     check(random_case(kQ5k, 40, 8192, 2048, 2048, true, rng), kLimit, "gdn qkv", s);
     for (const int64_t K : {512, 8192}) check_largest(K, s);
     check_every_size(rng, s);

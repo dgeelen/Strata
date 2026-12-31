@@ -119,6 +119,7 @@ __global__ void tp_even_kernel(float* __restrict__ up, int nb) {
 
 // A lane takes 32 values, 8 lanes a block of 256.  A CUDA block holds whole rows, whose lanes find the row's largest value together: `rows` neighbouring ones.
 // `branch` 0: 128 neighbouring rows make a tile.  Otherwise a tile is 32 neighbouring rows of each of four branches, which are `branch` rows apart.
+// A lane's columns are the same in all of its rows, so it holds their multipliers in registers: they are 128 bytes, and a row's weights 34 or fewer.
 template <int TYPE>
 __global__ void tp_weights_kernel(const uint8_t* __restrict__ W, size_t row_bytes, const float* __restrict__ up, int nb, size_t N, int rows,
                                   int4* __restrict__ out, float* __restrict__ scale, int branch) {
@@ -127,6 +128,12 @@ __global__ void tp_weights_kernel(const uint8_t* __restrict__ W, size_t row_byte
     for (int i = 0; i < 4; ++i) kv[i] = TYPE == 23 ? reinterpret_cast<const uint32_t*>(kvalues_iq4nl)[i] : 0u;
     __shared__ float tops[TP_MAX_BLOCKS];
     const int part = threadIdx.x & 7, unit = threadIdx.x >> 3, b = unit % nb, nth = unit / nb;
+    float e[32];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float4 f = reinterpret_cast<const float4*>(up + TP_BLOCK * b + 32 * part)[j];
+        e[4 * j] = f.x; e[4 * j + 1] = f.y; e[4 * j + 2] = f.z; e[4 * j + 3] = f.w;
+    }
     for (size_t first = (size_t) blockIdx.x * rows; first < N; first += (size_t) gridDim.x * rows) {
         const size_t n = first + nth;   // the row of the tiles; none past N, which is a multiple of 128 and so of `rows`
         const int row = (int) (n % TP_ROWS);
@@ -152,17 +159,11 @@ __global__ void tp_weights_kernel(const uint8_t* __restrict__ W, size_t row_byte
         i8_pack<TYPE>(raw, part, packed);
         i8_convert<TYPE>(packed, nullptr, nullptr, kv, q, m0, m1, base, part, &minimum);   // these three types have one integer scale a sub-block, m0
         const float k = i8_unit_scale(TYPE) ? base : base * (float) m0;
-        const float4* const u = reinterpret_cast<const float4*>(up + TP_BLOCK * b + 32 * part);
         float v[32], top = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const float4 f = u[j];
-            const float e[4] = {f.x, f.y, f.z, f.w};
-#pragma unroll
-            for (int n = 0; n < 4; ++n) {
-                v[4 * j + n] = fmaf((float) (int8_t) (q[j] >> (8 * n)), k, minimum) * e[n];
-                top = fmaxf(top, fabsf(v[4 * j + n]));
-            }
+        for (int j = 0; j < 32; ++j) {
+            v[j] = fmaf((float) (int8_t) (q[j >> 2] >> (8 * (j & 3))), k, minimum) * e[j];
+            top = fmaxf(top, fabsf(v[j]));
         }
 #pragma unroll
         for (int o = 1; o < 8; o <<= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
@@ -181,7 +182,7 @@ __global__ void tp_weights_kernel(const uint8_t* __restrict__ W, size_t row_byte
     }
 }
 
-// a CUDA block is a token, a wave 256 of its values, a lane 8; TOKENS: how many tokens a wave of the dot loop takes
+// a CUDA block does one token at a time, of which a wave takes 256 values and a lane 8; TOKENS: how many tokens a wave of the dot loop takes
 template <bool BF16, int TOKENS>
 __global__ void tp_activations_kernel(const uint16_t* __restrict__ x, long long ldx, int nb, const float* __restrict__ down, int4* __restrict__ out,
                                       float* __restrict__ scale, int rows) {
@@ -343,32 +344,42 @@ struct TpDense {
     }
 };
 
+// the multiprocessors of the current device, 0 when it does not say.  Callers can do without the count, so a failed question must not stay behind as CUDA's last
+// error: the check after the launches would take it for theirs.
+int tp_processors() {
+    static std::atomic<int> known[64];   // 1 + the count
+    int d = 0;
+    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 64) { (void) cudaGetLastError(); return 0; }
+    if (const int k = known[d].load(std::memory_order_relaxed)) return k - 1;
+    int n = 0;
+    if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d) != cudaSuccess) { (void) cudaGetLastError(); n = 0; }
+    known[d].store(1 + n, std::memory_order_relaxed);
+    return n;
+}
+// Blocks for a kernel whose blocks can each take any share of `n` pieces of work: `each` a multiprocessor.  A block that ends after one piece costs about as
+// much again as the piece: it has to be started, and to load what all pieces need.
+unsigned tp_blocks(int64_t n, int each) {
+    const int64_t most = tp_processors() > 0 ? (int64_t) tp_processors() * each : 65535;
+    return (unsigned) std::min(n, std::min<int64_t>(most, 65535));
+}
 template <int TYPE>
 void tp_weights(const void* W, int64_t N, int64_t K, const float* up, int4* out, float* scale, cudaStream_t s, int branch = 0) {
     const int nb = (int) (K / TP_BLOCK);
     int rows = 1;
     while (2 * rows * nb <= 32) rows *= 2;   // a power of two, so that it divides N
-    tp_weights_kernel<TYPE><<<(unsigned) std::min<int64_t>(65535, N / rows), 8 * nb * rows, 0, s>>>((const uint8_t*) W, iq_row_bytes(TYPE, K), up, nb, (size_t) N, rows, out, scale, branch);
+    // two are as many as a multiprocessor holds at a time (GTX 1660 Ti)
+    tp_weights_kernel<TYPE><<<tp_blocks(N / rows, 2), 8 * nb * rows, 0, s>>>((const uint8_t*) W, iq_row_bytes(TYPE, K), up, nb, (size_t) N, rows, out, scale, branch);
 }
 template <bool BF16, int TOKENS>
 void tp_activations(const uint16_t* X, int64_t ldx, int64_t K, int64_t T, float* columns, int4* out, float* scale, cudaStream_t s) {
     const int nb = (int) (K / TP_BLOCK);
     tp_columns_kernel<BF16><<<nb, TP_BLOCK, 0, s>>>(X, ldx, columns, (int) T);
     tp_even_kernel<<<1, TP_BLOCK, 0, s>>>(columns, nb);
-    tp_activations_kernel<BF16, TOKENS><<<(unsigned) std::min<int64_t>(T, 65535), nb * 32, 0, s>>>(X, ldx, nb, columns + K, out, scale, (int) T);
+    // Short rows gain nothing from fewer blocks: their kernel runs at the memory's speed as it is.  For long ones six a multiprocessor measured best, though it
+    // holds only one of 8,192 values at a time.
+    tp_activations_kernel<BF16, TOKENS><<<nb > 16 ? tp_blocks(T, 6) : (unsigned) std::min<int64_t>(T, 65535), nb * 32, 0, s>>>(X, ldx, nb, columns + K, out, scale, (int) T);
 }
 
-// the multiprocessors of the current device, 0 when it does not say
-int tp_processors() {
-    static std::atomic<int> known[64];   // 1 + the count
-    int d = 0;
-    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 64) return 0;
-    if (const int k = known[d].load(std::memory_order_relaxed)) return k - 1;
-    int n = 0;
-    if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d) != cudaSuccess) n = 0;
-    known[d].store(1 + n, std::memory_order_relaxed);
-    return n;
-}
 template <int TOKENS>
 void tp_dense(int type, const void* W, int64_t N, int64_t K, const uint16_t* X, int64_t ldx, float* Y, int64_t T, const TpDense& at, char* base, cudaStream_t s, bool x_bf16) {
     int4 *const w = (int4*) (base + at.weights), *const a = (int4*) (base + at.activations);
