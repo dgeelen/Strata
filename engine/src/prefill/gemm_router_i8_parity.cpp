@@ -2,14 +2,16 @@
 // in the GEMM's own scratch (GPU, synthetic, no model).
 //
 // Checked: the bits of native_i8 on a Q8_0 copy made elsewhere, in the router's shape and with an all-zero weight row; the same with a scratch so
-// small that the tokens go through in slices, where a copy the slices overwrite would show; no write past the last token's row; the scratch at its
+// small that the tokens go through in slices, where a copy the slices overwrite would show; two weights in one call, against one weight that holds the
+// rows of both, in the recurrence gates' shape (32 + 32 rows, which the kernels cover only together) and in 128 + 128, with no write behind the scratch; no write past the last token's row; the scratch at its
 // full size again for the next call; and the calls it declines, with Y left as it was: too few tokens, a row length
-// that is no whole number of blocks, a shape the kernels do not cover, a scratch that cannot hold the copy.  Exit 77 without a CUDA device.
+// that is no whole number of blocks, a shape the kernels do not cover, a scratch that cannot hold the copy, of one weight or of both.  Exit 77 without a CUDA device.
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/gemm.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -100,6 +102,37 @@ int main() {
     strata::prefill::Gemm g;
     std::string err;
     if (!g.init(s, 4096LL * 2048, err)) { std::printf("FAIL: init: %s\n", err.c_str()); return 1; }
+    constexpr size_t kGuard = 1 << 20, kWorkspace = 32 << 20;
+    uint8_t* const workspace = on_gpu(std::vector<uint8_t>(kWorkspace));
+    for (const int64_t half : {(int64_t) 32, (int64_t) 128}) {
+        const auto rows = [&](int64_t from) { return std::vector<uint16_t>(w.begin() + from * K, w.begin() + (from + half) * K); };
+        const uint16_t *first = on_gpu(rows(0)), *second = on_gpu(rows(half));   // apart in memory, as two tensors are
+        for (const int64_t elems : {4096LL * 2048, 1024LL * 1024}) {   // the second one forces slices
+            // a scratch in memory of the test's own, with a guard behind it that a copy sized for one weight only would overwrite
+            const std::vector<uint16_t> filled((size_t) elems + kGuard, 0x4bcd);
+            uint16_t* const buf = on_gpu(filled);
+            strata::prefill::Gemm two;
+            if (!two.init_external(s, buf, elems, workspace, kWorkspace, err)) { std::printf("FAIL: init: %s\n", err.c_str()); return 1; }
+            must(cudaMemcpy(Y, mark.data(), cells * 4, cudaMemcpyHostToDevice), "mark");
+            must(cudaMemcpy(Y2, mark.data(), cells * 4, cudaMemcpyHostToDevice), "mark");
+            const bool a = two.bf16_i8(X, first, Y, T, half, K, second), b = two.bf16_i8(X, W, Y2, T, 2 * half, K);
+            must(cudaStreamSynchronize(s), "sync");
+            std::printf("two weights of %lld rows, scratch of %lld elements\n", (long long) half, (long long) elems);
+            check(a && b, "both calls ran");
+            check(same(from_gpu(Y, cells), from_gpu(Y2, cells), cells), "the bits of one weight with the rows of both, guard row included");
+            check(two.scratch_elems() == elems, "the scratch has its full size again");
+            std::vector<uint16_t> behind(kGuard);
+            must(cudaMemcpy(behind.data(), buf + elems, kGuard * sizeof(uint16_t), cudaMemcpyDeviceToHost), "download");
+            check(std::equal(behind.begin(), behind.end(), filled.begin()), "nothing written behind the scratch");
+            must(cudaFree(buf), "free");
+        }
+        strata::prefill::Gemm one;   // room for the copy of one weight and a half
+        if (!one.init(s, half * K / 32 * 34 / 2 * 3 / 2, err)) { std::printf("FAIL: init: %s\n", err.c_str()); return 1; }
+        must(cudaMemcpy(Y, mark.data(), cells * 4, cudaMemcpyHostToDevice), "mark");
+        const bool ran = one.bf16_i8(X, first, Y, T, half, K, second);
+        must(cudaStreamSynchronize(s), "sync");
+        check(!ran && same(from_gpu(Y, cells), mark, cells), "declined: a scratch that holds the copy of one of the two weights");
+    }
     const auto declines = [&](strata::prefill::Gemm& gm, int64_t t, int64_t n, int64_t k, const char* what) {
         must(cudaMemcpy(Y, mark.data(), cells * 4, cudaMemcpyHostToDevice), "mark");
         const bool ran = gm.bf16_i8(X, W, Y, t, n, k);

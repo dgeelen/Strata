@@ -121,7 +121,9 @@ public:
     /// Y (rows of N, overwritten) = X W^T with W BF16, on native_i8's kernels: W is quantized to Q8_0 at the end of the scratch for this call only, which costs
     /// no memory and microseconds.  Not the bits of bf16(): Q8_0 rounds W to 8 bits per 32 values.  False, with nothing launched, below kBf16I8MinTokens tokens,
     /// when native_i8 does not cover the shape, or when the scratch cannot hold the copy beside a token.
-    bool bf16_i8(const uint16_t* X_bf16, const uint16_t* W_bf16, float* Y, int64_t T, int64_t N, int64_t K);
+    /// With W2, a second weight of N rows, a row of Y holds the N outputs of W and then those of W2: one product, in which each weight may be narrower than
+    /// the kernels cover (the recurrence's two gates have 32 rows, the kernels want 64).
+    bool bf16_i8(const uint16_t* X_bf16, const uint16_t* W_bf16, float* Y, int64_t T, int64_t N, int64_t K, const uint16_t* W2_bf16 = nullptr);
     static constexpr int64_t kBf16I8MinTokens = 96;   // shorter calls take so little time that rounding their weight buys nothing worth having
 
     /// A hyper-connection read's up projection and mix in one (hc_up_mix_two_pass, two_pass.hpp), for calls whose product native_i8 would run in two passes: the

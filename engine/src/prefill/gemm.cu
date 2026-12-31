@@ -2534,21 +2534,23 @@ bool Gemm::native_i8(const uint16_t* X, bool x_bf16, int ggml_type, const void* 
 #endif
 }
 
-bool Gemm::bf16_i8(const uint16_t* X_bf16, const uint16_t* W_bf16, float* Y, int64_t T, int64_t N, int64_t K) {
+bool Gemm::bf16_i8(const uint16_t* X_bf16, const uint16_t* W_bf16, float* Y, int64_t T, int64_t N, int64_t K, const uint16_t* W2_bf16) {
 #if !defined(__HIPCC__)
-    constexpr int kQ8_0 = 8;
-    if (T < kBf16I8MinTokens || K % 32 != 0 || !strata::kernels::native_dense_i8_supported(kQ8_0, N, K)) return false;
-    const int64_t blocks = N * K / 32, copy_elems = (blocks * 34 / 2 + 127) / 128 * 128;   // the kernels want 16-byte aligned weights
+    constexpr int kQ8_0 = 8, kBlockBytes = 34;
+    const int64_t outputs = W2_bf16 ? 2 * N : N;
+    if (T < kBf16I8MinTokens || K % 32 != 0 || !strata::kernels::native_dense_i8_supported(kQ8_0, outputs, K)) return false;
+    const int64_t blocks = outputs * K / 32, copy_elems = (blocks * kBlockBytes / 2 + 127) / 128 * 128;   // the kernels want 16-byte aligned weights
     const int64_t all = scratch_elems_, at = (all - copy_elems) / 128 * 128;
     if (at <= 0 || dense_i8_rows(T, K, (size_t) at * sizeof(uint16_t)) <= 0) return false;
     uint8_t* const copy = reinterpret_cast<uint8_t*>(scratch_ + at);
-    strata::kernels::fused_gr_quantize_q8_0(W_bf16, copy, blocks, stream_);
+    strata::kernels::fused_gr_quantize_q8_0(W_bf16, copy, N * K / 32, stream_);
+    if (W2_bf16) strata::kernels::fused_gr_quantize_q8_0(W2_bf16, copy + N * K / 32 * kBlockBytes, N * K / 32, stream_);
     scratch_elems_ = at;   // native_i8 sizes its slices by this, so it leaves the copy alone
-    const bool ran = native_i8(X_bf16, true, kQ8_0, copy, Y, T, N, K);
+    const bool ran = native_i8(X_bf16, true, kQ8_0, copy, Y, T, outputs, K);
     scratch_elems_ = all;
     return ran;
 #else
-    (void) X_bf16; (void) W_bf16; (void) Y; (void) T; (void) N; (void) K;
+    (void) X_bf16; (void) W_bf16; (void) Y; (void) T; (void) N; (void) K; (void) W2_bf16;
     return false;
 #endif
 }

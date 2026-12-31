@@ -5676,6 +5676,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BF16_I8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 1399,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "opt-in, CUDA only: which of these BF16 products of a prompt run on the int8 dot-product kernels, as a sum: 1 the attention indexer's key and query, 2 the recurrence's alpha and beta gates, 4 the PLE's value, 8 the draft layer's hyper-connection read (15: all). For cards without a BF16 or FP16 matrix unit (GTX 16xx), where they run in FP32. Unset or 0: off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BF16_TC",
    "backends": [
     "cuda-hip",

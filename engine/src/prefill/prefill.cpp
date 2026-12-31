@@ -1389,6 +1389,31 @@ inline bool hc_dp4a() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HC_DP4A"); return e != nullptr && std::atoi(e) != 0; }();
     return v;
 }
+// STRATA_BF16_I8 (CUDA): which of these BF16 products of a prompt run on the int8 kernels, as a sum: 1 the attention indexer's key and query (they pick
+// the cells a position attends to), 2 the recurrence's alpha and beta gates (one product of 64 outputs), 4 the PLE's value, 8 the hyper-connection read of
+// the draft layer.  Without a BF16 or FP16 matrix unit (GTX 16xx) they run in FP32, several times slower than such a card's int8 dot products.
+enum Bf16I8Part { kI8Indexer = 1, kI8GdnGates = 2, kI8PleValue = 4, kI8DraftRead = 8 };
+// Y = X W^T, rows of N, and with W2 another N outputs behind them; W null: this call has no such product to give (see the next function).  False: nothing
+// ran, the caller takes the BF16 product.  Says once per part what it did.
+bool bf16_i8_part(Bf16I8Part part, Gemm& gm, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, const uint16_t* W2 = nullptr) {
+    static const int parts = [] { const char* v = std::getenv("STRATA_BF16_I8"); return v != nullptr ? std::atoi(v) : 0; }();
+    if (!(parts & part)) return false;
+    const char* const what = part == kI8Indexer ? "the attention indexer's products" : part == kI8GdnGates ? "the recurrence's gates" :
+                             part == kI8PleValue ? "the PLE's value product" : "the draft layer's hyper-connection read";
+    static std::atomic<int> said_ran{0}, said_declined{0};
+    const bool ran = W != nullptr && gm.bf16_i8(X, W, Y, T, N, K, W2);
+    if (ran && !(said_ran.fetch_or(part) & part)) std::fprintf(stderr, "prefill: %s on the int8 dot-product kernels (STRATA_BF16_I8=%d)\n", what, parts);
+    if (!ran && T >= Gemm::kBf16I8MinTokens && !(said_declined.fetch_or(part) & part))
+        std::fprintf(stderr, "prefill: STRATA_BF16_I8=%d: %s could not run on the int8 kernels at %lld tokens and stayed in BF16\n", parts, what, (long long) T);
+    return ran;
+}
+// The same for weights of the model.  Not for a weight that is not resident as plain BF16, nor where something is added between or after the products
+// (`more`: the low-order parts of STRATA_PREFILL_BF16X2, a Loop adapter's corrections).
+bool bf16_i8_part(Bf16I8Part part, Gemm& gm, const uint16_t* X, bool more, const core::WeightRef* w, float* Y, int64_t T, const core::WeightRef* w2 = nullptr) {
+    const auto plain = [](const core::WeightRef* r) { return r->kind == core::WeightKind::Bf16InF32 && r->data && !r->q8_scale && !r->hc_q8; };
+    const bool fits = !more && plain(w) && (!w2 || (plain(w2) && w2->ne1 == w->ne1 && w2->ne0 == w->ne0));
+    return bf16_i8_part(part, gm, X, fits ? (const uint16_t*) w->data : nullptr, Y, T, w->ne1, w->ne0, w2 ? (const uint16_t*) w2->data : nullptr);
+}
 // STRATA_HC_WRITE_I8=1 (opt-in, read once; with STRATA_HC_DP4A, STRATA_TWO_PASS and STRATA_PF_FUSE_INJECT=1): a half-layer's end leaves the next hyper-connection
 // read's input in int8 (hc_write_i8.hpp), so the down projection need not read it back to quantize it.  CUDA only.
 inline bool hc_write_i8() {
@@ -4355,9 +4380,9 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         strata::kernels::add_streams_broadcast(h2, e2, Rm, Nn, (int) g.hc, (int) nb, m.cs);
         // the attention hyper-connection's read (its mixed input only: this pass writes nothing back)
         gr_norm_rs(Rm, w_hn, EPS, grs, xn16, nb, m.cs);
-        m.gemm.bf16(xn16, w_dn, lo, nb, LR, HCN);
+        if (!bf16_i8_part(kI8DraftRead, m.gemm, xn16, w_dn, lo, nb, LR, HCN)) m.gemm.bf16(xn16, w_dn, lo, nb, LR, HCN);
         gr_silu(lo, lo16, nb, m.cs);
-        m.gemm.bf16(lo16, w_up, gated, nb, HCN, LR);
+        if (!bf16_i8_part(kI8DraftRead, m.gemm, lo16, w_up, gated, nb, HCN, LR)) m.gemm.bf16(lo16, w_up, gated, nb, HCN, LR);
         gr_mix_r(Rm, grs, w_hn, gated, mixed, nullptr, nb, m.cs, mixed_h);
         // K and V into the drafter's cache, as the prompt path's QSA layers append theirs
         proj(mixed, mixed_h, w_k, Kc, nb, KV, Nn, 0);
@@ -7130,7 +7155,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         to_bf16(emb, e16, nb * N, m.cs, e16_lo);
                         m.gemm.invalidate_x_cache();   // e16 overwritten in-place from FP16 to BF16
                     }
-                    m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
+                    if (!bf16_i8_part(kI8PleValue, m.gemm, e16, e16_lo ? nullptr : pw.value_bf16, val, nb, N, N)) m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
                     if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
                     if (use_r16) r16_to_f32(m.Rb16 + s0 * D, m.R + s0 * D, nb * D, m.cs);
                     try {
@@ -7668,6 +7693,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                            m.ab, T, HV, HV, N);
                         }
 #endif
+#ifdef STRATA_WITH_LOOP
+                        const bool more = m.mixed_bf_lo != nullptr || loop_on;
+#else
+                        const bool more = m.mixed_bf_lo != nullptr;
+#endif
+                        if (!ab_cat_done) ab_cat_done = bf16_i8_part(kI8GdnGates, m.gemm, m.mixed_bf, more, wa, m.ab, T, wb);
                         if (!ab_cat_done) {
                             if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
 #ifdef STRATA_WITH_LOOP
@@ -7891,8 +7922,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (loop_on && !kva_state_only) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, kQFull, pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
 #endif
                     pt.mark(kPfQsaIdxG, cs);   // STRATA_PREFILL_TIMING: "qsa proj" is the k, v and q projections
-                    if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
-                    if (!kva_state_only && !(prune_all && l == prune_layer) && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (!bf16_i8_part(kI8Indexer, m.gemm, m.mixed_bf, m.mixed_bf_lo != nullptr, wik, m.idx_raw, T) &&
+                        !bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (!kva_state_only && !(prune_all && l == prune_layer) && !bf16_i8_part(kI8Indexer, m.gemm, m.mixed_bf, m.mixed_bf_lo != nullptr, wiq, m.q_idx, T) &&
+                        !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     pt.mark(kPfQsaPrep, cs);
                     if (qsa_fuse_nr()) {
                         const int64_t kv_ld = kv_cat_done ? 2 * kKvW : kKvW;

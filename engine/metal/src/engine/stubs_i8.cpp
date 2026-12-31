@@ -7,7 +7,7 @@
 //   native_expert_i8_scratch_bytes                         the size formula of iq_kernels.cu (keep in step)
 //   native_expert_i8                                       stops the engine with its name, like stubs.cpp, if it is ever reached
 //   Gemm::native_i8 (STRATA_HC_DP4A's product)             false: not run, so the switch stops the prompt path with its own error
-//   Gemm::bf16_i8 (STRATA_ROUTER_I8's product)             false: not run, the caller takes the BF16 product
+//   Gemm::bf16_i8 (STRATA_ROUTER_I8, STRATA_BF16_I8)       false: not run, the caller takes the BF16 product
 
 #include <cstddef>
 #include <cstdint>
@@ -42,4 +42,4 @@ void native_expert_i8(const NativeExpertLayout&, const unsigned long long*, cons
 }  // namespace strata::kernels
 
 bool strata::prefill::Gemm::native_i8(const uint16_t*, bool, int, const void*, float*, int64_t, int64_t, int64_t, int64_t) { return false; }
-bool strata::prefill::Gemm::bf16_i8(const uint16_t*, const uint16_t*, float*, int64_t, int64_t, int64_t) { return false; }
+bool strata::prefill::Gemm::bf16_i8(const uint16_t*, const uint16_t*, float*, int64_t, int64_t, int64_t, const uint16_t*) { return false; }
