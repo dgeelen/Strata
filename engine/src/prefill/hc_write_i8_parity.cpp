@@ -96,32 +96,34 @@ Written write_bf16(const Inputs& in, bool combine, cudaStream_t s) {
     r.R = R.get(); r.rs = rs.get(); r.inj = out.get(); r.xn = xn.get();
     return r;
 }
-Written write_i8(const Inputs& in, bool combine, int wave, cudaStream_t s, bool r16 = false, int64_t rows16 = 0) {
+Written write_i8(const Inputs& in, bool combine, cudaStream_t s, bool r16 = false, int64_t rows16 = 0) {
     const Dev<uint16_t> R16(to_r16(in.R));
     const Dev<float> R(in.R), bo(in.bo), Dm(in.Dm), w(in.w), shared(in.shared), sg(in.sg), inj(in.inj), norm(in.norm), down(in.down);
     const Dev<int32_t> slot(in.slot);
     const Dev<uint16_t> wi(in.w_inj);
     Dev<float> rs((size_t) (in.T * HC)), out((size_t) (in.T * HC)), scales((size_t) in.T);
-    Dev<int8_t> codes(p::hc_codes_bytes(in.T, wave, D) + kGuard);
+    Dev<int8_t> codes(p::hc_codes_bytes(in.T, D) + kGuard);
     Written r;
     r.ran = p::gr_write_norm_rs_inject_i8(r16 ? (void*) R16.p : R.p, combine ? nullptr : bo.p, combine ? Dm.p : nullptr, combine ? slot.p : nullptr, combine ? w.p : nullptr, combine ? shared.p : nullptr,
-                                          combine ? sg.p : nullptr, inj.p, HC, norm.p, wi.p, down.p, kEps, rs.p, {codes.p, scales.p, wave}, out.p, in.T, s, r16, rows16);
+                                          combine ? sg.p : nullptr, inj.p, HC, norm.p, wi.p, down.p, kEps, rs.p, {codes.p, scales.p}, out.p, in.T, s, r16, rows16);
     ck(cudaStreamSynchronize(s), "int8 write");
     ck(cudaGetLastError(), "launch");
     r.R = R.get(); r.rs = rs.get(); r.inj = out.get(); r.scales = scales.get(); r.codes = codes.get(); r.R16 = R16.get();
     return r;
 }
-int8_t code_at(const Written& w, int wave, int64_t t, int64_t d) { return w.codes[(size_t) (((t / wave * (D / 16) + d / 16) * wave + t % wave) * 16 + d % 16)]; }
+// the order native_dense_two_pass_codes documents
+constexpr int64_t wave = k::kTwoPassTokens;
+int8_t code_at(const Written& w, int64_t t, int64_t d) { return w.codes[(size_t) (((t / wave * (D / 16) + d / 16) * wave + t % wave) * 16 + d % 16)]; }
 
-void check_write(int64_t T, bool combine, int wave, std::mt19937& rng, cudaStream_t s) {
+void check_write(int64_t T, bool combine, std::mt19937& rng, cudaStream_t s) {
     const Inputs in = random_inputs(T, rng);
-    const Written a = write_bf16(in, combine, s), b = write_i8(in, combine, wave, s);
+    const Written a = write_bf16(in, combine, s), b = write_i8(in, combine, s);
     const bool same = same_bits(a.R, b.R) && same_bits(a.rs, b.rs) && same_bits(a.inj, b.inj);
     int64_t off = 0, short_of = 0, unwritten = 0;
     for (int64_t t = 0; t < T; ++t) {
         int top = 0;
         for (int64_t d = 0; d < D; ++d) {
-            const int q = code_at(b, wave, t, d);
+            const int q = code_at(b, t, d);
             const float want = from_bf16(a.xn[(size_t) (t * D + d)]) * in.down[(size_t) d];
             top = std::max(top, std::abs(q));
             off += !(std::fabs((double) q * b.scales[(size_t) t] - want) <= 0.501 * b.scales[(size_t) t]);
@@ -130,23 +132,23 @@ void check_write(int64_t T, bool combine, int wave, std::mt19937& rng, cudaStrea
     }
     // the last wave's places without a token, and the bytes behind them
     for (int64_t t = T; t < (T + wave - 1) / wave * wave; ++t)
-        for (int64_t d = 0; d < D; ++d) unwritten += code_at(b, wave, t, d) == -1;
+        for (int64_t d = 0; d < D; ++d) unwritten += code_at(b, t, d) == -1;
     const int64_t spare = (T + wave - 1) / wave * wave - T;
     const bool inside = unwritten == spare * D && std::all_of(b.codes.end() - (std::ptrdiff_t) kGuard, b.codes.end(), [](int8_t v) { return v == -1; });
     const bool ok = a.ran && b.ran && same && off == 0 && short_of == 0 && inside;
-    std::printf("write%s T %4lld wave %d: %s%s%s\n", combine ? " and combine" : "", (long long) T, wave, ok ? "ok" : "FAIL", b.ran ? "" : ", not run", same ? "" : ", other bits");
+    std::printf("write%s T %4lld: %s%s%s\n", combine ? " and combine" : "", (long long) T, ok ? "ok" : "FAIL", b.ran ? "" : ", not run", same ? "" : ", other bits");
     if (off || short_of) std::printf("  %lld values off by more than half a step, %lld tokens whose largest is not 127\n", (long long) off, (long long) short_of);
     if (!inside) std::printf("  written past the last token\n");
     g_fail += !ok;
 }
 
 // a state in FP16 gives the bits that the same values in FP32 give, and is left as the FP16 of the FP32 state
-void check_r16(int64_t T, bool combine, int wave, std::mt19937& rng, cudaStream_t s) {
+void check_r16(int64_t T, bool combine, std::mt19937& rng, cudaStream_t s) {
     Inputs in = random_inputs(T, rng);
     round_to_r16(in.R);
-    const Written a = write_i8(in, combine, wave, s), b = write_i8(in, combine, wave, s, true);
+    const Written a = write_i8(in, combine, s), b = write_i8(in, combine, s, true);
     const bool ok = a.ran && b.ran && same_bits(a.rs, b.rs) && same_bits(a.inj, b.inj) && same_bits(a.scales, b.scales) && a.codes == b.codes && to_r16(a.R) == b.R16;
-    std::printf("write%s, state in FP16, T %4lld wave %d: %s\n", combine ? " and combine" : "", (long long) T, wave, ok ? "ok" : "FAIL");
+    std::printf("write%s, state in FP16, T %4lld: %s\n", combine ? " and combine" : "", (long long) T, ok ? "ok" : "FAIL");
     g_fail += !ok;
 }
 
@@ -164,7 +166,7 @@ void check_rows16(int64_t T, int64_t rows16, bool r16, std::mt19937& rng, cudaSt
         }
         std::fill(h + N, h + 2 * N, (uint16_t) 0x7e00);
     }
-    const Written a = write_i8(in, true, 20, s, r16), b = write_i8(half, true, 20, s, r16, rows16);
+    const Written a = write_i8(in, true, s, r16), b = write_i8(half, true, s, r16, rows16);
     const bool ok = a.ran && b.ran && same_bits(a.rs, b.rs) && same_bits(a.inj, b.inj) && same_bits(a.scales, b.scales) && a.codes == b.codes && (r16 ? a.R16 == b.R16 : same_bits(a.R, b.R));
     std::printf("write and combine, %lld of %lld expert rows in FP16, state in %s: %s\n", (long long) rows16, (long long) (T * KU), r16 ? "FP16" : "FP32", ok ? "ok" : "FAIL");
     g_fail += !ok;
@@ -177,7 +179,7 @@ void check_r16_range(std::mt19937& rng, cudaStream_t s) {
     in.R[high] = 262000.0f; in.R[low] = -262000.0f;
     in.inj[7 * HC] = in.inj[9 * HC + 3] = 1.0f;
     in.bo[(size_t) (7 * N + 1234)] = 1e6f; in.bo[(size_t) (9 * N + 77)] = -1e6f;
-    const Written a = write_i8(in, false, 20, s), b = write_i8(in, false, 20, s, true);
+    const Written a = write_i8(in, false, s), b = write_i8(in, false, s, true);
     const float up = __half2float(__ushort_as_half(b.R16[high])), down = __half2float(__ushort_as_half(b.R16[low]));
     expect(a.ran && b.ran && std::fabs(a.R[high]) > 262080.0f && std::fabs(a.R[low]) > 262080.0f && up == std::copysign(65504.0f, a.R[high]) && down == std::copysign(65504.0f, a.R[low]),
            "a state beyond FP16's range is kept at its largest value");
@@ -186,14 +188,14 @@ void check_r16_range(std::mt19937& rng, cudaStream_t s) {
 // one token with a value that is no number spoils its own scale and no other's
 void check_odd(float odd, const char* what, std::mt19937& rng, cudaStream_t s, bool r16 = false) {
     Inputs in = random_inputs(30, rng);
-    const Written clean = write_i8(in, false, 20, s, r16);
+    const Written clean = write_i8(in, false, s, r16);
     in.R[(size_t) (7 * D + 3 * N + 1234)] = odd;
-    const Written w = write_i8(in, false, 20, s, r16);
+    const Written w = write_i8(in, false, s, r16);
     bool ok = w.ran && std::isnan(w.scales[7]);
     for (int64_t t = 0; t < 30; ++t) ok &= t == 7 || w.scales[(size_t) t] == clean.scales[(size_t) t];
-    // piece i of token t is at (t / 20 * D / 16 + i) * 20 + t % 20
+    // code_at's order, the other way round
     for (size_t i = 0; i < w.codes.size(); ++i) {
-        const int64_t place = (int64_t) i / 16, t = place / (20 * (D / 16)) * 20 + place % 20;
+        const int64_t place = (int64_t) i / 16, t = place / (wave * (D / 16)) * wave + place % wave;
         ok &= t == 7 || t >= 30 || w.codes[i] == clean.codes[i];
     }
     expect(ok, what);
@@ -279,7 +281,7 @@ void check_state(int64_t T, bool odd, std::mt19937& rng, cudaStream_t s) {
 }
 
 // write, then multiply, as a prompt does; against the product in FP64 from the BF16 write's rows
-void check_product(int64_t T, int wave, std::mt19937& rng, cudaStream_t s) {
+void check_product(int64_t T, std::mt19937& rng, cudaStream_t s) {
     const Weights w = random_weights(rng);
     Inputs in = random_inputs(T, rng);
     in.norm[17] = 0.0f;   // a column that is never used
@@ -295,11 +297,11 @@ void check_product(int64_t T, int wave, std::mt19937& rng, cudaStream_t s) {
     const std::vector<float> f = factors.get();
     check_ratio(w, in.norm, ratio.get());
     in.down.assign(f.begin() + D, f.end());
-    const Written a = write_bf16(in, true, s), b = write_i8(in, true, wave, s);
+    const Written a = write_bf16(in, true, s), b = write_i8(in, true, s);
     const Dev<int8_t> codes(b.codes);
     const Dev<float> scales(b.scales);
     Dev<float> Y((size_t) ((T + 3) * LR));
-    ran &= k::native_dense_two_pass_codes(8, W.p, LR, D, codes.p, scales.p, wave, factors.p, Y.p, T, scratch.p, need, s);
+    ran &= k::native_dense_two_pass_codes(8, W.p, LR, D, codes.p, scales.p, factors.p, Y.p, T, scratch.p, need, s);
     ck(cudaStreamSynchronize(s), "product");
     ck(cudaGetLastError(), "launch");
     const std::vector<float> y = Y.get();
@@ -319,7 +321,7 @@ void check_product(int64_t T, int wave, std::mt19937& rng, cudaStream_t s) {
     const bool tail = std::all_of(y.begin() + (std::ptrdiff_t) (T * LR), y.end(), [](float v) { uint32_t u; std::memcpy(&u, &v, 4); return u == 0xffffffffu; }) &&
                       std::all_of(scr.begin() + (std::ptrdiff_t) need, scr.end(), [](uint8_t v) { return v == 0xff; });
     const bool ok = ran && a.ran && b.ran && rel < 2.2e-2 && tail;
-    std::printf("product T %4lld wave %d: relative RMS %.1e (at most 2.2e-02)  %s%s%s\n", (long long) T, wave, rel, ok ? "ok" : "FAIL", ran ? "" : ", not run", tail ? "" : ", written past the end");
+    std::printf("product T %4lld: relative RMS %.1e (at most 2.2e-02)  %s%s%s\n", (long long) T, rel, ok ? "ok" : "FAIL", ran ? "" : ", not run", tail ? "" : ", written past the end");
     g_fail += !ok;
 }
 
@@ -330,21 +332,21 @@ void check_refusals(std::mt19937& rng, cudaStream_t s) {
     const Dev<float> R(in.R), bo(in.bo), inj(in.inj), norm(in.norm), down(in.down);
     const Dev<uint16_t> wi(in.w_inj);
     Dev<float> rs((size_t) (T * HC)), out((size_t) (T * HC)), scales((size_t) T);
-    Dev<int8_t> codes(p::hc_codes_bytes(T, 20, D) + 16);
-    const auto write = [&](const float* from, const float* factors, int8_t* to, int wave, int64_t tokens) {
-        return p::gr_write_norm_rs_inject_i8(R.p, from, nullptr, nullptr, nullptr, nullptr, nullptr, inj.p, HC, norm.p, wi.p, factors, kEps, rs.p, {to, scales.p, wave}, out.p, tokens, s);
+    Dev<int8_t> codes(p::hc_codes_bytes(T, D) + 16);
+    const auto write = [&](const float* from, const float* factors, int8_t* to, int64_t tokens) {
+        return p::gr_write_norm_rs_inject_i8(R.p, from, nullptr, nullptr, nullptr, nullptr, nullptr, inj.p, HC, norm.p, wi.p, factors, kEps, rs.p, {to, scales.p}, out.p, tokens, s);
     };
     const size_t need = k::native_dense_two_pass_scratch_bytes(T, LR, D);
     Dev<uint8_t> W((size_t) (LR * D / 32 * 34)), scratch(need);
     Dev<float> factors((size_t) (2 * D + 4)), Y((size_t) (T * LR));
-    const auto product = [&](int type, int64_t n, int64_t width, int8_t* from, int wave, float* f, size_t bytes, int64_t tokens) {
-        return k::native_dense_two_pass_codes(type, W.p, n, width, from, scales.p, wave, f, Y.p, tokens, scratch.p, bytes, s);
+    const auto product = [&](int type, int64_t n, int64_t width, int8_t* from, float* f, size_t bytes, int64_t tokens) {
+        return k::native_dense_two_pass_codes(type, W.p, n, width, from, scales.p, f, Y.p, tokens, scratch.p, bytes, s);
     };
-    bool any = write(nullptr, down.p, codes.p, 20, T) || write(bo.p, down.p + 1, codes.p, 20, T) || write(bo.p, down.p, codes.p + 4, 20, T) || write(bo.p, down.p, codes.p, 18, T) ||
-               write(bo.p, down.p, codes.p, 20, 0);
-    any |= product(4, LR, D, codes.p, 20, factors.p, need, T) || product(8, LR + 1, D, codes.p, 20, factors.p, need, T) || product(8, LR, D + 32, codes.p, 20, factors.p, need, T) ||
-           product(8, LR, D, codes.p + 4, 20, factors.p, need, T) || product(8, LR, D, codes.p, 18, factors.p, need, T) || product(8, LR, D, codes.p, 20, factors.p + 1, need, T) ||
-           product(8, LR, D, codes.p, 20, factors.p, need - 1, T) || product(8, LR, D, codes.p, 20, factors.p, need, 0);
+    bool any = write(nullptr, down.p, codes.p, T) || write(bo.p, down.p + 1, codes.p, T) || write(bo.p, down.p, codes.p + 4, T) ||
+               write(bo.p, down.p, codes.p, 0);
+    any |= product(4, LR, D, codes.p, factors.p, need, T) || product(8, LR + 1, D, codes.p, factors.p, need, T) || product(8, LR, D + 32, codes.p, factors.p, need, T) ||
+           product(8, LR, D, codes.p + 4, factors.p, need, T) || product(8, LR, D, codes.p, factors.p + 1, need, T) ||
+           product(8, LR, D, codes.p, factors.p, need - 1, T) || product(8, LR, D, codes.p, factors.p, need, 0);
     any |= k::two_pass_ratio(4, W.p, LR, D, norm.p, factors.p, scratch.p, need, s) || k::two_pass_ratio(8, W.p, LR, D, norm.p, factors.p, scratch.p, 1024, s) ||
            p::hc_state_factors(R.p, rs.p, down.p, T, factors.p + 1, s) || p::hc_state_factors(R.p, rs.p, down.p, 0, factors.p, s);
     ck(cudaStreamSynchronize(s), "refusals");
@@ -364,11 +366,10 @@ int main() {
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
     std::mt19937 rng(5);
     for (const bool combine : {false, true}) {
-        for (const int wave : {12, 16, 20, 28}) check_write(65, combine, wave, rng, s);
-        for (const int64_t T : {1, 19, 20, 21, 300}) check_write(T, combine, 20, rng, s);
+        for (const int64_t T : {1, 15, 16, 17, 65, 300}) check_write(T, combine, rng, s);
     }
     for (const bool combine : {false, true})
-        for (const int64_t T : {1, 21, 300}) check_r16(T, combine, 20, rng, s);
+        for (const int64_t T : {1, 21, 300}) check_r16(T, combine, rng, s);
     check_r16_range(rng, s);
     for (const bool r16 : {false, true})
         for (const int64_t rows16 : {1, 100, 167, 168}) check_rows16(21, rows16, r16, rng, s);
@@ -378,8 +379,7 @@ int main() {
     check_odd(INFINITY, "an infinity spoils its own token's scale only", rng, s);
     for (const int64_t T : {1, 63, 65, 200}) check_state(T, false, rng, s);
     check_state(65, true, rng, s);
-    for (const int64_t T : {1, 40, 700}) check_product(T, k::two_pass_wave(T, LR), rng, s);
-    for (const int wave : {12, 16, 20, 28}) check_product(100, wave, rng, s);   // a prompt's length picks one of these
+    for (const int64_t T : {1, 40, 100, 700}) check_product(T, rng, s);
     check_refusals(rng, s);
     std::printf(g_fail ? "hc_write_i8_parity: %d FAILED\n" : "hc_write_i8_parity: ok\n", g_fail);
     return g_fail ? 1 : 0;

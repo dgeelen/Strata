@@ -6,7 +6,6 @@
 // after the last token alone; a second run gives the same bits.
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/two_pass.hpp"
-#include "strata/kernels/two_pass_rule.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -20,6 +19,7 @@
 #include <functional>
 #include <limits>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace k = strata::kernels;
@@ -159,8 +159,8 @@ void check(const Case& c, double limit, const char* what, cudaStream_t s) {
 }
 
 // every code, and so every product, at its largest, over rows of K values: a sum that outgrew its integer would show at the longest
-void check_largest(int64_t K, cudaStream_t s) {
-    const int64_t T = 17, N = 128;
+void check_largest(int64_t N, int64_t K, cudaStream_t s) {
+    const int64_t T = 17;
     Case c{kQ8, T, N, K, K, false, {}, {}};
     c.w.resize((size_t) (N * K / 32 * 34));
     for (size_t b = 0; b < c.w.size(); b += 34) { const uint16_t d = to_half(0.01f); std::memcpy(&c.w[b], &d, 2); std::memset(&c.w[b + 2], 127, 32); }
@@ -170,25 +170,24 @@ void check_largest(int64_t K, cudaStream_t s) {
     }
 }
 
-// Each size a wave can take has a dot loop of its own, and the card's number of multiprocessors decides which one a call gets.  So the calls are looked up:
-// for every size the smallest with a tile just full, one token over and one short.
-void check_every_size(std::mt19937& rng, cudaStream_t s) {
-    cudaDeviceProp prop{};
-    ck(cudaGetDeviceProperties(&prop, 0), "device");
-    for (const int size : {12, 16, 20, 28})
-        for (const int over : {0, 1, size - 1}) {
-            int64_t T = 0, N = 0;
-            for (int64_t n = 256; n <= 2048; n *= 2)
-                for (int64_t t = size + over; t <= 2400; t += size)
-                    if (k::two_pass_tokens(t, n, prop.multiProcessorCount) == size) {
-                        if (N == 0 || t * n < T * N) { T = t; N = n; }
-                        break;
-                    }
-            char what[32];
-            std::snprintf(what, sizeof what, "%d a wave", size);
-            if (N == 0) { std::printf("  %s: no call of up to 2,400 tokens gets it with %d multiprocessors\n", what, prop.multiProcessorCount); ++g_fail; continue; }
-            check(random_case(kQ8, T, N, 512, 512, true, rng), kLimit, what, s);
+// A wave of the dot loop takes 256 rows, or 128 where the rows are no multiple of 256.  Both must give a row the same bits, whichever rows stand beside it.
+void check_rows_alone(std::mt19937& rng, cudaStream_t s) {
+    for (const int64_t T : {1, 16, 17, 130, 300}) {
+        const Case all = random_case(kQ8, T, 768, 512, 512, true, rng);
+        const Result whole = run(all, "768 rows", s);
+        const size_t row = all.w.size() / 768;
+        bool same = true;
+        for (const auto& [first, n] : {std::pair<int64_t, int64_t>{0, 128}, {128, 128}, {128, 384}, {512, 256}}) {
+            Case part = all;
+            part.N = n;
+            part.w.assign(all.w.begin() + (ptrdiff_t) (first * (int64_t) row), all.w.begin() + (ptrdiff_t) ((first + n) * (int64_t) row));
+            const Result r = run(part, "some of them", s);
+            for (int64_t t = 0; t < T; ++t) same &= std::memcmp(&r.y[(size_t) (t * n)], &whole.y[(size_t) (t * 768 + first)], (size_t) n * 4) == 0;
         }
+        char what[64];
+        std::snprintf(what, sizeof what, "a row's bits do not depend on the others, %d tokens", (int) T);
+        expect(same, what);
+    }
 }
 
 void check_odd_values(std::mt19937& rng, cudaStream_t s) {
@@ -262,6 +261,7 @@ void check_refusals(std::mt19937& rng, cudaStream_t s) {
     refused("refused: a stride under K", [&] { return k::native_dense_two_pass(8, W, N, K, x, K - 8, Y, T, scr, need, s, false); });
     refused("refused: a scratch one byte short", [&] { return k::native_dense_two_pass(8, W, N, K, x, K, Y, T, scr, need - 1, s, false); });
     refused("refused: 8,448 inputs", [&] { return k::native_dense_two_pass(8, W, 128, 8448, x, 8448, Y, 1, scr, (size_t) 1 << 40, s, false); });
+    refused("refused: more tokens than a launch has room for", [&] { return k::native_dense_two_pass(8, W, N, K, x, K, Y, 65535 * 128 + 1, scr, (size_t) 1 << 40, s, false); });
     refused("refused: no tokens", [&] { return k::native_dense_two_pass(8, W, N, K, x, K, Y, 0, scr, need, s, false); });
     cudaFree(W); cudaFree(X); cudaFree(scr); cudaFree(Y);
 }
@@ -287,8 +287,11 @@ int main() {
     // more tokens than the card takes CUDA blocks for at such a width, so that a block has to do several, and not all blocks as many
     check(random_case(kQ8, 700, 256, 8192, 8192, true, rng), kLimit, "hc_down, many tokens", s);
     check(random_case(kQ5k, 40, 8192, 2048, 2048, true, rng), kLimit, "gdn qkv", s);
-    for (const int64_t K : {512, 8192}) check_largest(K, s);
-    check_every_size(rng, s);
+    for (const int64_t N : {640, 768, 2048})   // an odd number of 128 rows, and waves of 256
+        for (const int64_t T : {31, 257}) check(random_case(kQ8, T, N, 512, 512, true, rng), kLimit, "rows", s);
+    for (const int64_t N : {128, 256})   // 4 and 8 rows a lane
+        for (const int64_t K : {512, 8192}) check_largest(N, K, s);
+    check_rows_alone(rng, s);
     check_odd_values(rng, s);
     check_refusals(rng, s);
     std::printf(g_fail ? "native_dense_two_pass_parity: %d FAILED\n" : "native_dense_two_pass_parity: ok\n", g_fail);

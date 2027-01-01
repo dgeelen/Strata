@@ -276,8 +276,8 @@ int main() {
     std::mt19937 rng(12);
     const double kLimit = 3.8e-2;   // 2.1e-2 to 3.5e-2 measured: a row of weights, a token's activations and its hidden features have one int8 scale each
     check({512, 512, {1}, 0, 0, -1, "one entry"}, kLimit, rng, s);
-    check({512, 512, {19, 20, 21, 1, 41}, 0, 0, -1, "around the tiles' edges"}, kLimit, rng, s);
-    check({512, 512, {0, 5, 0, 0, 20, 0}, 0, 0, -1, "experts without tokens"}, kLimit, rng, s);
+    check({512, 512, {15, 16, 17, 1, 33}, 0, 0, -1, "around the tiles' edges"}, kLimit, rng, s);
+    check({512, 512, {0, 5, 0, 0, 16, 0}, 0, 0, -1, "experts without tokens"}, kLimit, rng, s);
     check({512, 512, {0, 0}, 0, 0, -1, "no tokens at all"}, kLimit, rng, s);
     check({512, 512, {9, 40, 3}, 7, 0, -1, "a first entry that is not 0"}, kLimit, rng, s);
     check({512, 512, {130, 200, 1}, 0, 0, -1, "more than one block"}, kLimit, rng, s);

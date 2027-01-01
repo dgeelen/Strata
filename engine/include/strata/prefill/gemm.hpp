@@ -131,11 +131,11 @@ public:
     bool hc_up_mix(int ggml_type, const void* W_blocks, const uint16_t* X_bf16, const void* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed_bf16,
                    uint16_t* mixed_fp16, int64_t T, int64_t n_embd, int64_t branches, int64_t K, bool r16 = false);
 
-    /// native_i8 from rows that are int8 already (native_dense_two_pass_codes, two_pass.hpp).  codes_wave: how many tokens a wave of the dot loop will take, which the
-    /// rows' order depends on, or 0 when native_i8 would not run such a call in two passes.  The other two are two_pass.hpp's functions on this object's scratch and stream.
-    int codes_wave(int64_t T, int64_t N, int64_t K);
+    /// native_i8 from rows that are int8 already (native_dense_two_pass_codes, two_pass.hpp).  codes_fit: whether native_i8 would run such a call in two passes.
+    /// The other two are two_pass.hpp's functions on this object's scratch and stream.
+    bool codes_fit(int64_t T, int64_t N, int64_t K);
     bool codes_ratio(int ggml_type, const void* W_blocks, int64_t N, int64_t K, const float* input_scale, float* ratio);
-    bool native_codes(int ggml_type, const void* W_blocks, const int8_t* codes, const float* scales, int wave, const float* factors, float* Y, int64_t T, int64_t N, int64_t K);
+    bool native_codes(int ggml_type, const void* W_blocks, const int8_t* codes, const float* scales, const float* factors, float* Y, int64_t T, int64_t N, int64_t K);
 
     /// HIP gfx103x (prompt_f16()): bf16() takes X as the FP16 image the prompt path's kernels write (set_act_f16),
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in

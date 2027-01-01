@@ -14,6 +14,7 @@ namespace strata::prefill {
 namespace {
 
 constexpr int N = 2048, HC = 4, KU = 8, THREADS = 256, WAVES = THREADS / 32, PER = N / 4 / THREADS;   // a thread takes PER runs of 4 values of each branch
+constexpr int TOKENS = strata::kernels::kTwoPassTokens;   // which the dot loop that reads the rows takes at a time
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + __expf(-x)); }
 __device__ __forceinline__ uint32_t bf16(float f) {
@@ -79,7 +80,7 @@ template <bool COMBINE, bool R16, bool DM16>
 __global__ void __launch_bounds__(THREADS, 2) write_i8_kernel(void* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                                               const float* __restrict__ w, const float* __restrict__ shared, const float* __restrict__ sg, const float* __restrict__ inj,
                                                               int64_t inj_ld, const float* __restrict__ norm, const uint16_t* __restrict__ w_inj, const float* __restrict__ down, float eps,
-                                                              float* __restrict__ rs_out, int32_t* __restrict__ codes, float* __restrict__ scales, int wave, float* __restrict__ inj_out,
+                                                              float* __restrict__ rs_out, int32_t* __restrict__ codes, float* __restrict__ scales, float* __restrict__ inj_out,
                                                               int64_t rows16) {
     __shared__ float sh[WAVES];
     __shared__ __align__(16) float xs[N];
@@ -177,13 +178,13 @@ __global__ void __launch_bounds__(THREADS, 2) write_i8_kernel(void* __restrict__
     for (int i = 0; i < WAVES; ++i) top = fmaxf(top, sh[i]);
     const float inv = top > 0.0f ? 127.0f / top : 0.0f;
     if (tid == 0) scales[t] = top <= FLT_MAX ? top * (1.0f / 127.0f) : NAN;   // NAN makes all of this token's outputs NaN, and nobody else's
-    int32_t* const o = codes + (t / wave * (N * HC / 16) * wave + t % wave) * 4 + (tid & 3);
+    int32_t* const o = codes + (t / TOKENS * (N * HC / 16) * TOKENS + t % TOKENS) * 4 + (tid & 3);
 #pragma unroll
     for (int c = 0; c < HC; ++c)
 #pragma unroll
         for (int k = 0; k < PER; ++k) {
             const float4 v = times(widen(kept[c][k]), reinterpret_cast<const float4*>(down + c * N)[tid + k * THREADS]);
-            o[(int64_t) (c * (N / 16) + k * (THREADS / 4) + (tid >> 2)) * wave * 4] = (int32_t) (code(v.x, inv) | code(v.y, inv) << 8 | code(v.z, inv) << 16 | code(v.w, inv) << 24);
+            o[(int64_t) (c * (N / 16) + k * (THREADS / 4) + (tid >> 2)) * TOKENS * 4] = (int32_t) (code(v.x, inv) | code(v.y, inv) << 8 | code(v.z, inv) << 16 | code(v.w, inv) << 24);
         }
 }
 
@@ -233,13 +234,12 @@ bool gr_write_norm_rs_inject_i8(void* R, const float* bo, const float* Dm, const
                                 float* inj_next_out, int64_t T, void* stream, bool r16, int64_t rows16) {
     if (!kWidth) return false;
     if (T <= 0 || T > INT32_MAX / 2 || !R || !inj || !w_norm_next || !w_inj_next || !down || !rs || !out.codes || !out.scales || !inj_next_out) return false;
-    if (out.wave != 12 && out.wave != 16 && out.wave != 20 && out.wave != 28) return false;
     if (!bo && (!Dm || !slot || !w || !shared || !sg)) return false;
     if ((((uintptr_t) R | (uintptr_t) bo | (uintptr_t) Dm | (uintptr_t) shared | (uintptr_t) w_norm_next | (uintptr_t) down | (uintptr_t) out.codes) & 15u) != 0 ||
         ((uintptr_t) w_inj_next & 7u) != 0) return false;
     const auto run = [&](auto kernel) {
         kernel<<<(unsigned) T, THREADS, 0, (cudaStream_t) stream>>>(R, bo, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next, down, eps, rs, (int32_t*) out.codes, out.scales,
-                                                                   out.wave, inj_next_out, rows16);
+                                                                   inj_next_out, rows16);
     };
     if (bo) { if (r16) run(write_i8_kernel<false, true, false>); else run(write_i8_kernel<false, false, false>); }
     else if (rows16 > 0) { if (r16) run(write_i8_kernel<true, true, true>); else run(write_i8_kernel<true, false, true>); }

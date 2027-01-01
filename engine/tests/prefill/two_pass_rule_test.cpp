@@ -38,15 +38,6 @@ int main() {
     // a single token, no token
     CHECK(!two_pass_dense_wins(1, 256, 8192));
     CHECK(!two_pass_dense_wins(0, 256, 8192));
-    // tokens a wave, on 24 multiprocessors
-    CHECK(two_pass_tokens(3840, 8192, 24) == 20);   // many blocks: the fastest a token
-    CHECK(two_pass_tokens(1890, 256, 24) == 20);    // 24 blocks: one full round
-    CHECK(two_pass_tokens(2110, 256, 24) == 12);    // 28 blocks of 20 would take two rounds, for as long as 48 do
-    CHECK(two_pass_tokens(6144, 256, 24) == 16);    // 96 blocks: four full rounds
-    CHECK(two_pass_tokens(2600, 256, 24) == 28);    // 24 blocks
-    CHECK(two_pass_tokens(1, 128, 24) == 12);       // one block: the one that is done first
-    CHECK(two_pass_tokens(3840, 8192, 0) == 20);    // a card that did not say
-    CHECK(two_pass_tokens(0, 8192, 24) == 20);
     // launches of experts
     CHECK(two_pass_experts_win(70 * 16, 16));     // whole prompts are as fast with 35 to 70
     CHECK(!two_pass_experts_win(70 * 16 - 1, 16));

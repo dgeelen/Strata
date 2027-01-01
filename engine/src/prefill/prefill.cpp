@@ -7365,7 +7365,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                 if (xn_codes.codes != nullptr) {
                     const bool ct = g_cold.begin();
-                    if (!hc_i8 || !m.gemm.native_codes(wd->hc_type, wd->hc_q8, xn_codes.codes, xn_codes.scales, xn_codes.wave, xn_factors, m.lo, T, wd->ne1, wd->ne0)) {
+                    if (!hc_i8 || !m.gemm.native_codes(wd->hc_type, wd->hc_q8, xn_codes.codes, xn_codes.scales, xn_factors, m.lo, T, wd->ne1, wd->ne0)) {
                         err = "prefill: STRATA_HC_WRITE_I8 left int8 rows that " + sd + " could not be multiplied with";
                         return false;
                     }
@@ -11483,11 +11483,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // m.xn16 holds two bytes a value, so the int8 rows, a last wave's empty places and the scales fit in it
                     if (hc_write_i8() && win && wdn && wdn->hc_q8 && wdn->ne0 == D && wdn->ne1 == LR && hc_dp4a() && pf_fuse_inject_mode() == 1 && ldx == D && !use_r16 &&
                         !(half == 1 && moe_combine_deferred && moe_combine_dm16)) {
-                        const int wave = m.gemm.codes_wave(T, LR, D);
-                        const size_t bytes = wave > 0 ? hc_codes_bytes(T, wave, D) : 0;
-                        const float* const f = wave > 0 && bytes + (size_t) T * sizeof(float) <= (size_t) T * D * sizeof(uint16_t)
+                        const size_t bytes = hc_codes_bytes(T, D);
+                        const float* const f = m.gemm.codes_fit(T, LR, D) && bytes + (size_t) T * sizeof(float) <= (size_t) T * D * sizeof(uint16_t)
                                                    ? m.hc_down_factors(nl, half == 0 ? 1 : 0, wdn, (const float*) wnn->data, m.R, m.grs, T, r16_live) : nullptr;
-                        const HcCodes to{reinterpret_cast<int8_t*>(m.xn16), reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(m.xn16) + bytes), wave};
+                        const HcCodes to{reinterpret_cast<int8_t*>(m.xn16), reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(m.xn16) + bytes)};
                         const bool combine = half == 1 && moe_combine_deferred;
                         if (f != nullptr && gr_write_norm_rs_inject_i8(m.R, combine ? nullptr : m.bo, m.Dm, m.slot_dev, m.w, m.shared, m.sg, inj_cur, HC, (const float*) wnn->data,
                                                                        (const uint16_t*) win->data, f + D, EPS, m.grs, to, inj_alt, T, m.cs, r16_live, combine ? moe_rows16 : 0)) {
