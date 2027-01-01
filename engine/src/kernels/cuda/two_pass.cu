@@ -264,10 +264,13 @@ __device__ __forceinline__ void tp_dot_loop(const int4* __restrict__ w, const in
     }
 }
 
-// ROWS: 8, or 4 where the rows are no multiple of 256
-template <int ROWS>
+// FP16, at most the largest finite value, as the fused kernels store expert rows (moe_fused_iq.cu); but a NaN stays one
+__device__ __forceinline__ __half tp_half(float f) { return __float2half(f > 65504.0f ? 65504.0f : f < -65504.0f ? -65504.0f : f); }
+
+// ROWS: 8, or 4 where the rows are no multiple of 256.  OUT16: y holds FP16
+template <int ROWS, bool OUT16>
 __global__ void __launch_bounds__(TP_WAVES * 32, 1) tp_dot_kernel(const int4* __restrict__ w, const float* __restrict__ ws, const int4* __restrict__ a,
-                                                                   const float* __restrict__ as, float* __restrict__ y, long long N, int nb, int T) {
+                                                                   const float* __restrict__ as, void* __restrict__ y, long long N, int nb, int T) {
     const int lane = threadIdx.x & 31, group = blockIdx.y * TP_WAVES + (threadIdx.x >> 5);
     if (group * TP_TOKENS >= T) return;
     const size_t row = (size_t) blockIdx.x * 32 * ROWS;
@@ -280,10 +283,13 @@ __global__ void __launch_bounds__(TP_WAVES * 32, 1) tp_dot_kernel(const int4* __
 #pragma unroll
     for (int j = 0; j < TP_TOKENS; ++j)
         if (group * TP_TOKENS + j < T) {
-            float* const o = y + (long long) (group * TP_TOKENS + j) * N + row + lane;
+            const size_t at = (size_t) (group * TP_TOKENS + j) * N + row + lane;
             const float s = as[j];
 #pragma unroll
-            for (int i = 0; i < ROWS; ++i) o[32 * i] = (float) q[j][i] * (k[i] * s);
+            for (int i = 0; i < ROWS; ++i) {
+                const float v = (float) q[j][i] * (k[i] * s);
+                if constexpr (OUT16) static_cast<__half*>(y)[at + 32 * i] = tp_half(v); else static_cast<float*>(y)[at + 32 * i] = v;
+            }
         }
 }
 
@@ -412,20 +418,23 @@ void tp_weights_any(int type, const void* W, int64_t N, int64_t K, const float* 
     else if (type == 13) tp_weights<13>(W, N, K, up, out, scale, s);
     else tp_weights<23>(W, N, K, up, out, scale, s);
 }
-void tp_dot(const int4* w, const float* ws, const int4* a, const float* as, float* Y, int64_t T, int64_t N, int64_t K, cudaStream_t s) {
+void tp_dot(const int4* w, const float* ws, const int4* a, const float* as, float* Y, int64_t T, int64_t N, int64_t K, cudaStream_t s, bool out16 = false) {
     constexpr int kTokens = TP_TOKENS * TP_WAVES;
     const auto run = [&](auto kernel, int rows) {
         kernel<<<dim3((unsigned) (N / rows), (unsigned) ((T + kTokens - 1) / kTokens)), TP_WAVES * 32, 0, s>>>(w, ws, a, as, Y, N, (int) (K / TP_BLOCK), (int) T);
     };
-    if (N % 256 == 0) run(tp_dot_kernel<8>, 256); else run(tp_dot_kernel<4>, 128);
+    if (out16) run(tp_dot_kernel<8, true>, 256);
+    else if (N % 256 == 0) run(tp_dot_kernel<8, false>, 256);
+    else run(tp_dot_kernel<4, false>, 128);
 }
-void tp_dense(int type, const void* W, int64_t N, int64_t K, const uint16_t* X, int64_t ldx, float* Y, int64_t T, const TpDense& at, char* base, cudaStream_t s, bool x_bf16) {
+void tp_dense(int type, const void* W, int64_t N, int64_t K, const uint16_t* X, int64_t ldx, float* Y, int64_t T, const TpDense& at, char* base, cudaStream_t s, bool x_bf16,
+              bool out16) {
     int4 *const w = (int4*) (base + at.weights), *const a = (int4*) (base + at.activations);
     float *const ws = (float*) (base + at.weight_scales), *const as = (float*) (base + at.activation_scales), *const columns = (float*) (base + at.columns);
     if (x_bf16) tp_activations<true>(X, ldx, K, T, columns, a, as, s);
     else tp_activations<false>(X, ldx, K, T, columns, a, as, s);
     tp_weights_any(type, W, N, K, columns, w, ws, s);
-    tp_dot(w, ws, a, as, Y, T, N, K, s);
+    tp_dot(w, ws, a, as, Y, T, N, K, s, out16);
 }
 
 // what every product here needs of its weights, its size and its scratch
@@ -667,9 +676,6 @@ __global__ void tp_expert_weights_kernel(TpExperts c) {
     if (b == 0) (GU ? c.ws_gu : c.ws_down)[(size_t) (g * groups + r) * TP_ROWS + row] = top;
 }
 
-// FP16, at most the largest finite value, as the fused kernels store expert rows (moe_fused_iq.cu); but a NaN stays one
-__device__ __forceinline__ __half tp_half(float f) { return __float2half(f > 65504.0f ? 65504.0f : f < -65504.0f ? -65504.0f : f); }
-
 // A row between its two forms, in place: a CUDA block is a row and holds it in registers while it writes
 constexpr int TP_ROW_PER = 8;
 template <bool TO16>
@@ -760,13 +766,13 @@ size_t tp_experts_layout(const NativeExpertLayout& L, int64_t groups, int64_t en
 size_t native_dense_two_pass_scratch_bytes(int64_t T, int64_t N, int64_t K) noexcept { return TpDense(T, N, K).bytes; }
 
 bool native_dense_two_pass(int ggml_type, const void* W, int64_t N, int64_t K, const uint16_t* X, int64_t ldx, float* Y, int64_t T, void* scratch, size_t scratch_bytes,
-                           void* stream, bool x_bf16) {
-    if (!tp_covers(ggml_type, W, N, K, T, scratch) || ldx < K || (((uintptr_t) X | (uintptr_t) (ldx * 2)) & 15u) != 0) return false;
+                           void* stream, bool x_bf16, bool out16) {
+    if ((out16 && N % 256) || !tp_covers(ggml_type, W, N, K, T, scratch) || ldx < K || (((uintptr_t) X | (uintptr_t) (ldx * 2)) & 15u) != 0) return false;
     const TpDense at(T, N, K);
     if (at.bytes > scratch_bytes) return false;
     const cudaStream_t s = (cudaStream_t) stream;
     char* const base = (char*) scratch;
-    tp_dense(ggml_type, W, N, K, X, ldx, Y, T, at, base, s, x_bf16);
+    tp_dense(ggml_type, W, N, K, X, ldx, Y, T, at, base, s, x_bf16, out16);
     tp_check("native_dense_two_pass");
     return true;
 }

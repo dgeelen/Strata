@@ -5,6 +5,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 namespace strata::prefill {
@@ -22,19 +23,27 @@ constexpr int REC_ROW = HV / G;   // a group has 8 rows of y16, and each holds t
 static_assert(REC_ROW * REC * 2 <= HV * S);
 __device__ __forceinline__ size_t by8_record(int head, long long ld16) { return (size_t) (head / REC_ROW) * (ld16 / 2) + (size_t) (head % REC_ROW) * REC; }
 
+// Four of h's values: a float4, or in FP16 a uint2
+__device__ __forceinline__ float4 by8_four(float4 v) { return v; }
+__device__ __forceinline__ float4 by8_four(uint2 v) {
+    const auto f = [](uint32_t u) { return __half2float(__ushort_as_half((uint16_t) u)); };
+    return make_float4(f(v.x), f(v.x >> 16), f(v.y), f(v.y >> 16));
+}
+
 // A wave takes one group and key head; its lanes share out the 128 values of a row.
-__global__ void gdn_by8_records_kernel(const float* __restrict__ h, const float* __restrict__ gate, const float* __restrict__ beta, float* __restrict__ rec,
+template <class H4>
+__global__ void gdn_by8_records_kernel(const H4* __restrict__ h, const float* __restrict__ gate, const float* __restrict__ beta, float* __restrict__ rec,
                                        long long ld16, int groups) {
     __shared__ float kk[8][G][G], qk[8][G][G];
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, i = blockIdx.x * 8 + w;
     if (i >= groups * HK) return;
     const int b = i / HK, qh = i % HK;
-    const float* const ht = h + (size_t) b * G * C + qh * S;
+    const H4* const ht = h + ((size_t) b * G * C + qh * S) / 4;
     float4 q[G], k[G];
 #pragma unroll
     for (int t = 0; t < G; ++t) {
-        q[t] = ((const float4*) (ht + (size_t) t * C))[lane];
-        k[t] = ((const float4*) (ht + (size_t) t * C + HK * S))[lane];
+        q[t] = by8_four(ht[(size_t) t * C / 4 + lane]);
+        k[t] = by8_four(ht[((size_t) t * C + HK * S) / 4 + lane]);
     }
     const auto dot = [](float4 a, float4 c) {
         float v = a.x * c.x + a.y * c.y + a.z * c.z + a.w * c.w;
@@ -97,7 +106,8 @@ __device__ __forceinline__ void by8_get(float4 l, float (&v)[4]) { v[0] = l.x; v
 //   2  parts[][0 and 1] hold wave 1's share of W'k and W'q
 //   3  parts[][0] holds r; a lane of wave 0 has read wave 1's share there before writing
 //   4  parts[][1] holds what the state's update needs
-__global__ void __launch_bounds__(64 * PAIRS, 3) gdn_by8_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const float* __restrict__ rec, long long ld16,
+template <class H4>
+__global__ void __launch_bounds__(64 * PAIRS, 3) gdn_by8_scan_kernel(float* __restrict__ state, const H4* __restrict__ h, const float* __restrict__ rec, long long ld16,
                                                                    float* __restrict__ y, int groups) {
     constexpr int NL = 2 * G * (S / 4) / (64 * PAIRS);   // 16-byte loads a thread copies of a group
     __shared__ float4 stage[2][2][G][S / 4];             // [group & 1][q, k][token]
@@ -111,15 +121,15 @@ __global__ void __launch_bounds__(64 * PAIRS, 3) gdn_by8_scan_kernel(float* __re
     float W[8][4];
 #pragma unroll
     for (int n = 0; n < 8; ++n) by8_get(*state_row(n), W[n]);
-    const float4* qk = (const float4*) (h + qh * S);   // q; k is HK * S further
-    const float4* v = (const float4*) (h + 2 * HK * S + head * S + col) + g * (C / 4);
+    const H4* qk = h + qh * S / 4;   // q; k is HK * S further
+    const H4* v = h + (2 * HK * S + head * S + col) / 4 + g * (C / 4);
     const float* rc = rec + by8_record(head, ld16);
     float4* out = (float4*) (y + ((size_t) g * HV + head) * S + col);
     const auto copy = [&](int to) {
 #pragma unroll
         for (int n = 0; n < NL; ++n) {
             const int i = threadIdx.x + 64 * PAIRS * n, which = i / (G * S / 4), t = i / (S / 4) % G, at = i % (S / 4);
-            stage[to][which][t][at] = qk[which * (HK * S / 4) + t * (C / 4) + at];
+            stage[to][which][t][at] = by8_four(qk[which * (HK * S / 4) + t * (C / 4) + at]);
         }
         qk += G * C / 4;
     };
@@ -162,7 +172,7 @@ __global__ void __launch_bounds__(64 * PAIRS, 3) gdn_by8_scan_kernel(float* __re
         __syncthreads();   // 2
         float a[4] = {0.0f, 0.0f, 0.0f, 0.0f}, x[4];
         if (w == 0) {
-            const float4 k0 = own[0], k1 = sum[0][g][c4], q0 = own[1], q1 = sum[1][g][c4], v0 = *v;
+            const float4 k0 = own[0], k1 = sum[0][g][c4], q0 = own[1], q1 = sum[1][g][c4], v0 = by8_four(*v);
             const float c = rc[REC_C + g], cq = rc[REC_CQ + g];
             r[g][c4] = make_float4(v0.x - c * (k0.x + k1.x), v0.y - c * (k0.y + k1.y), v0.z - c * (k0.z + k1.z), v0.w - c * (k0.w + k1.w));
             by8_get(make_float4(cq * (q0.x + q1.x), cq * (q0.y + q1.y), cq * (q0.z + q1.z), cq * (q0.w + q1.w)), a);
@@ -210,14 +220,17 @@ __global__ void __launch_bounds__(64 * PAIRS, 3) gdn_by8_scan_kernel(float* __re
 
 }  // namespace
 
-bool gdn_rec_by8(float* state, const float* h, const float* gate, const float* beta, float* y, uint16_t* y16, int64_t ld16, int64_t T, void* stream) {
+bool gdn_rec_by8(float* state, const void* h, const float* gate, const float* beta, float* y, uint16_t* y16, int64_t ld16, int64_t T, void* stream, bool h16) {
     if (T <= 0 || T % G || T / G > (INT32_MAX - 7) / HK || y16 == nullptr || ld16 < (int64_t) HV * S || ld16 % 8) return false;
     if ((((uintptr_t) state | (uintptr_t) h | (uintptr_t) y | (uintptr_t) y16) & 15u) != 0) return false;
     const cudaStream_t s = (cudaStream_t) stream;
     const int groups = (int) (T / G);
     float* const rec = (float*) y16;
-    gdn_by8_records_kernel<<<(unsigned) ((groups * HK + 7) / 8), 256, 0, s>>>(h, gate, beta, rec, ld16, groups);
-    gdn_by8_scan_kernel<<<HV * BLOCKS, 64 * PAIRS, 0, s>>>(state, h, rec, ld16, y, groups);
+    const auto run = [&](const auto* four) {
+        gdn_by8_records_kernel<<<(unsigned) ((groups * HK + 7) / 8), 256, 0, s>>>(four, gate, beta, rec, ld16, groups);
+        gdn_by8_scan_kernel<<<HV * BLOCKS, 64 * PAIRS, 0, s>>>(state, four, rec, ld16, y, groups);
+    };
+    if (h16) run((const uint2*) h); else run((const float4*) h);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) strata::core::exit_device_error("prefill gdn_rec_by8", cudaGetErrorString(e));
     return true;
 }

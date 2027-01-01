@@ -23,8 +23,9 @@ size_t native_dense_two_pass_scratch_bytes(int64_t T, int64_t N, int64_t K) noex
 /// Y[t * N + n] = sum_k W[n, k] X[t * ldx + k] for t < T, W the GGUF blocks of `ggml_type` (N rows of K values), X FP16, or BF16 with `x_bf16`.
 /// Covered: IQ4_XS, Q5_K and Q8_0, N a multiple of 128 and K of 256, K at most 8,192, W and every row of X aligned to 16 bytes, a scratch large enough.  False: not
 /// covered, nothing launched.  A token with an infinite or NaN activation gets NaN outputs and leaves the other tokens alone.
+/// out16: Y holds rows of N FP16 values, at most the largest finite one; N a multiple of 256 then.
 bool native_dense_two_pass(int ggml_type, const void* W, int64_t N, int64_t K, const uint16_t* X, int64_t ldx, float* Y, int64_t T, void* scratch,
-                           size_t scratch_bytes, void* stream, bool x_bf16);
+                           size_t scratch_bytes, void* stream, bool x_bf16, bool out16 = false);
 
 /// native_dense_two_pass's second half, for a caller that makes its activations int8 itself (prefill/hc_write_i8.hpp) and so has no look at all of them first.
 /// The columns are then evened out by what the caller expects their size to be.

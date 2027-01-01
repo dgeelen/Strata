@@ -170,6 +170,39 @@ void check_largest(int64_t N, int64_t K, cudaStream_t s) {
     }
 }
 
+// out16: the FP32 result rounded to FP16, at most its largest finite value; a NaN stays one
+void check_out16(std::mt19937& rng, cudaStream_t s) {
+    for (const int64_t T : {1, 16, 130}) {
+        const int64_t N = 512, K = 1024, guard = 64;
+        Case c = random_case(kIq4xs, T, N, K, K, false, rng);
+        for (int64_t i = 0; i < K; ++i) c.x[(size_t) ((T - 1) * K + i)] = to_half(6e4f * (i % 2 ? 1.0f : -0.5f));   // the last token's outputs leave FP16
+        if (T > 2) c.x[(size_t) (K + 5)] = 0x7e00;                                                                 // and the second one's are NaN
+        const size_t n = (size_t) (T * N), need = k::native_dense_two_pass_scratch_bytes(T, N, K);
+        uint8_t *W = nullptr, *scr = nullptr;
+        uint16_t *X = nullptr, *H = nullptr;
+        float* Y = nullptr;
+        ck(cudaMalloc((void**) &W, c.w.size()), "W"); ck(cudaMalloc((void**) &X, c.x.size() * 2), "X"); ck(cudaMalloc((void**) &scr, need), "scratch");
+        ck(cudaMalloc((void**) &Y, n * 4), "Y"); ck(cudaMalloc((void**) &H, (n + guard) * 2), "H");
+        ck(cudaMemcpy(W, c.w.data(), c.w.size(), cudaMemcpyHostToDevice), "W copy"); ck(cudaMemcpy(X, c.x.data(), c.x.size() * 2, cudaMemcpyHostToDevice), "X copy");
+        ck(cudaMemset(H, 0xff, (n + guard) * 2), "H ones"); ck(cudaDeviceSynchronize(), "inputs in place");
+        const bool ran = k::native_dense_two_pass(c.f.type, W, N, K, X, K, Y, T, scr, need, s, false) &&
+                         k::native_dense_two_pass(c.f.type, W, N, K, X, K, (float*) H, T, scr, need, s, false, true);
+        ck(cudaStreamSynchronize(s), "run");
+        std::vector<float> y(n);
+        std::vector<uint16_t> h(n + guard);
+        ck(cudaMemcpy(y.data(), Y, n * 4, cudaMemcpyDeviceToHost), "Y back"); ck(cudaMemcpy(h.data(), H, h.size() * 2, cudaMemcpyDeviceToHost), "H back");
+        bool same = ran, large = false;
+        for (size_t i = 0; i < n; ++i) {
+            large |= std::fabs(y[i]) > 65504.0f;
+            same &= std::isnan(y[i]) ? (h[i] & 0x7fff) > 0x7c00 : h[i] == to_half(std::fmin(std::fmax(y[i], -65504.0f), 65504.0f));
+        }
+        for (size_t i = n; i < h.size(); ++i) same &= h[i] == 0xffff;
+        std::printf("FP16 outputs, %lld tokens: %s\n", (long long) T, same && large ? "ok" : "FAIL");
+        g_fail += !(same && large);
+        cudaFree(W); cudaFree(X); cudaFree(scr); cudaFree(Y); cudaFree(H);
+    }
+}
+
 // A wave of the dot loop takes 256 rows, or 128 where the rows are no multiple of 256.  Both must give a row the same bits, whichever rows stand beside it.
 void check_rows_alone(std::mt19937& rng, cudaStream_t s) {
     for (const int64_t T : {1, 16, 17, 130, 300}) {
@@ -262,6 +295,7 @@ void check_refusals(std::mt19937& rng, cudaStream_t s) {
     refused("refused: a scratch one byte short", [&] { return k::native_dense_two_pass(8, W, N, K, x, K, Y, T, scr, need - 1, s, false); });
     refused("refused: 8,448 inputs", [&] { return k::native_dense_two_pass(8, W, 128, 8448, x, 8448, Y, 1, scr, (size_t) 1 << 40, s, false); });
     refused("refused: more tokens than a launch has room for", [&] { return k::native_dense_two_pass(8, W, N, K, x, K, Y, 65535 * 128 + 1, scr, (size_t) 1 << 40, s, false); });
+    refused("refused: FP16 outputs, 128 of them", [&] { return k::native_dense_two_pass(8, W, 128, K, x, K, Y, T, scr, need, s, false, true); });
     refused("refused: no tokens", [&] { return k::native_dense_two_pass(8, W, N, K, x, K, Y, 0, scr, need, s, false); });
     cudaFree(W); cudaFree(X); cudaFree(scr); cudaFree(Y);
 }
@@ -293,6 +327,7 @@ int main() {
         for (const int64_t K : {512, 8192}) check_largest(N, K, s);
     check_rows_alone(rng, s);
     check_odd_values(rng, s);
+    check_out16(rng, s);
     check_refusals(rng, s);
     std::printf(g_fail ? "native_dense_two_pass_parity: %d FAILED\n" : "native_dense_two_pass_parity: ok\n", g_fail);
     return g_fail ? 1 : 0;

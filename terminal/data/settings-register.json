@@ -19461,6 +19461,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_FP16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 482,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/GDN_CONTRACT.md:69"
+   ],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "opt-in, CUDA only: the values the Gated DeltaNet layers' kernels hand each other in a prompt (the qkv and gate projections, the convolution's result) are FP16, not FP32. Needs STRATA_DENSE_DP4A=1, STRATA_TWO_PASS and calls whose projections it runs in two passes, 256 tokens or more; shorter ones stay in FP32. The recurrence then runs in groups of 8 tokens, as with STRATA_GDN_BY8=1. Not bit-identical. [include/strata/prefill/gdn_fp16.hpp]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_FUSE",
    "backends": [
     "cuda",

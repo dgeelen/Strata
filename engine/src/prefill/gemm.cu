@@ -2534,6 +2534,20 @@ bool Gemm::native_i8(const uint16_t* X, bool x_bf16, int ggml_type, const void* 
 #endif
 }
 
+bool Gemm::native_f16_out(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K) {
+#if !defined(__HIPCC__)
+    if (!dense_dp4a_on() || two_pass() < 1 || !strata::kernels::two_pass_dense_wins(T, N, K) ||
+        !strata::kernels::native_dense_two_pass(ggml_type, W_blocks, N, K, X, K, reinterpret_cast<float*>(Y), T, scratch_, (size_t) scratch_elems_ * sizeof(uint16_t),
+                                                stream_, false, true))
+        return false;
+    if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);   // as in native_i8
+    return true;
+#else
+    (void) X; (void) ggml_type; (void) W_blocks; (void) Y; (void) T; (void) N; (void) K;
+    return false;
+#endif
+}
+
 bool Gemm::bf16_i8(const uint16_t* X_bf16, const uint16_t* W_bf16, float* Y, int64_t T, int64_t N, int64_t K, const uint16_t* W2_bf16) {
 #if !defined(__HIPCC__)
     constexpr int kQ8_0 = 8, kBlockBytes = 34;

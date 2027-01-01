@@ -66,6 +66,8 @@ the 6144 columns and leave the pad columns untouched (the harness fills them wit
 2. `STRATA_GDN_BY8=1` and `T >= 64`, calls with output only: `gdn_rec_by8` (`gdn_by8.hpp`; FP32, groups of 8 tokens, scan grid
    `HV x S/64` blocks of 256 threads, 20 KB smem, any CUDA card). Its scratch is `y16`, which step 5 fills afterwards. Up to 7
    tokens after the last whole group run on `gdn_rec_cols_pipe_kernel`. Tier 2 below.
+   `STRATA_GDN_FP16=1` runs the same kernels outside this dispatch (`gdn_recurrence_fp16`, `gdn_fp16.hpp`): `qkv`, `z` and `h` are FP16, the state and
+   `y` stay FP32, and only the tokens after the last whole group come through here.
 3. `STRATA_GDN_CHUNKED=1` (`=2` skips the SM-count test) and `T >= 128`: `gdn_rec_chunked` (FP32, C = 32, scan grid `HK x S/16 = 128`
    blocks of 384 threads, 93.7 KB smem; sm_80+).
 4. else `gdn_rec_kh_kernel` when `gdn_keyhead_ok()` (sm_80+, all 64 blocks resident), otherwise `gdn_rec_cols_pipe_kernel`

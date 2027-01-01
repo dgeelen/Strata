@@ -118,6 +118,10 @@ public:
     bool native_i8(const uint16_t* X, bool x_bf16, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                    int64_t ldx = 0);
 
+    /// native() to rows of N in FP16 (native_dense_two_pass's out16), for the calls it would run in two passes (STRATA_DENSE_DP4A, STRATA_TWO_PASS).  False, with nothing
+    /// launched, for the others.
+    bool native_f16_out(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K);
+
     /// Y (rows of N, overwritten) = X W^T with W BF16, on native_i8's kernels: W is quantized to Q8_0 at the end of the scratch for this call only, which costs
     /// no memory and microseconds.  Not the bits of bf16(): Q8_0 rounds W to 8 bits per 32 values.  False, with nothing launched, below kBf16I8MinTokens tokens,
     /// when native_i8 does not cover the shape, or when the scratch cannot hold the copy beside a token.

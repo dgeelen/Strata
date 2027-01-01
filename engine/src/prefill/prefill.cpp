@@ -176,6 +176,7 @@ bool ple_batch_enabled() {
 }  // namespace
 #include "strata/core/defaults_026.hpp"
 #include "strata/prefill/hc_write_i8.hpp"
+#include "strata/prefill/gdn_fp16.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/kva.hpp"   // STRATA_KVA: the optional approximate-prefill plan (research, off by default)
 
@@ -471,6 +472,15 @@ inline bool staged_group_gather() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PREFILL_GROUP_GATHER");
         return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+// STRATA_GDN_FP16=1 (opt-in, CUDA): prompt calls whose qkv and z projections run in two passes (STRATA_TWO_PASS) keep those, and the convolution's result, in FP16
+// (gdn_fp16.hpp).  Shorter calls stay in FP32.
+[[maybe_unused]] inline bool pf_gdn_fp16() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GDN_FP16");
+        return v != nullptr && v[0] == '1';
     }();
     return on;
 }
@@ -5453,6 +5463,14 @@ void expert_rows16_say(bool used) {   // once for each outcome
         std::fprintf(stderr, "prefill: STRATA_EXPERT_ROWS16=1: a layer's expert rows stay FP32. It needs STRATA_HC_WRITE_I8=1 with all that asks for, "
                              "STRATA_PF_FUSE_COMBINE_WRITE=1 and the experts on the int8 kernels of one GPU\n");
 }
+// Once for each outcome.  Calls that run in one pass for being short, and those without an output, stay in FP32 on purpose
+[[maybe_unused]] void gdn_fp16_say(bool ran, int64_t T) {
+    static std::atomic<bool> said_ran{false}, said_declined{false};
+    if (ran && !said_ran.exchange(true)) std::fprintf(stderr, "prefill: the Gated DeltaNet's values between its kernels are kept in FP16 (STRATA_GDN_FP16=1)\n");
+    if (!ran && T >= 256 && !said_declined.exchange(true))
+        std::fprintf(stderr, "prefill: STRATA_GDN_FP16=1: a call of %lld tokens stayed in FP32. It needs STRATA_DENSE_DP4A=1, STRATA_TWO_PASS and room in the GEMM scratch, and covers "
+                             "prompts read chunk by chunk, without STRATA_PF_AUX_OVERLAP, a LoRA or an output buffer cut short for the double-stage recurrence\n", (long long) T);
+}
 void hc_write_i8_say(bool ran, int64_t T) {   // once for each outcome; short chunks are left to BF16 on purpose
     static std::atomic<bool> said_ran{false}, said_declined{false};
     if (ran && !said_ran.exchange(true))
@@ -7647,7 +7665,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }();
                     bool qkvz_cat_done = false;
                     bool qkv_is_bf16 = false, z_is_bf16 = false;
+                    [[maybe_unused]] bool gdn16 = false;   // m.qkv and m.z, and then m.hbuf, hold FP16 (STRATA_GDN_FP16)
                     auto run_gdn_qkvz = [&]() -> bool {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                        // qkv first: it needs the most scratch, so where it ran z runs too.  If z did not, both are made again below, in FP32.
+                        // One layout gives m.y fewer rows than the chunk has (gdn_alias_disjoint_y_layout), for a recurrence that never fills it; this one does.
+                        const bool y_fits = m.y_h != nullptr && (reinterpret_cast<const float*>(m.y_h) < m.y || reinterpret_cast<const float*>(m.y_h) >= m.y + T * ZV);
+                        gdn16 = pf_gdn_fp16() && T >= kGdnFp16Min && !kva_state_only && y_fits &&
+#ifdef STRATA_WITH_LOOP
+                                !loop_on &&
+#endif
+                                wqkv->native_data && wg->native_data && wqkv->ne1 == g.ssm_conv_channels && wg->ne1 == ZV &&
+                                m.gemm.native_f16_out(m.mixed_h, wqkv->native_type, wqkv->native_data, reinterpret_cast<uint16_t*>(m.qkv), T, wqkv->ne1, wqkv->ne0) &&
+                                m.gemm.native_f16_out(m.mixed_h, wg->native_type, wg->native_data, reinterpret_cast<uint16_t*>(m.z), T, wg->ne1, wg->ne0);
+                        if (pf_gdn_fp16() && !kva_state_only) gdn_fp16_say(gdn16, T);
+                        if (gdn16) return true;
+#endif
 #if defined(STRATA_USE_HIP)
                         static const bool r97_gdn_bf16out = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_GDN_BF16OUT", false) &&
                             strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_GDN", true) &&
@@ -7738,6 +7771,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                                                  ;
                     if (aux_overlap_gdn) {
+                        if (pf_gdn_fp16()) gdn_fp16_say(false, T);
                         if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                         if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf)) return false;
@@ -7797,7 +7831,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                     bool* const gdn_y_bf16_ptr = (ld_y == 0) ? &gdn_y_bf16 : nullptr;
 #endif
-                    if (!kva_state_only) {
+                    if (!kva_state_only && !gdn16) {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
                         fused_gdn = gdn_conv_recurrence_fused_aux(
                             conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta,
@@ -7816,6 +7850,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         fused_gdn = gdn_conv_recurrence_fused(conv,m.qkv,(const float*)wc->data,m.hbuf,state,m.gate,m.beta,
                             m.z,(const float*)wnm->data,EPS,EPS,m.y,m.y_h,T,m.cs,ld_y);
 #endif
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                    if (gdn16) {
+                        uint16_t *const h16 = reinterpret_cast<uint16_t*>(m.hbuf), *const z16 = reinterpret_cast<uint16_t*>(m.z);
+                        bool ran = gdn_conv_fp16(conv, reinterpret_cast<const uint16_t*>(m.qkv), (const float*) wc->data, h16, T, EPS, m.cs);
+                        pt.mark(kPfGdnRec, cs);
+                        ran = ran && gdn_recurrence_fp16(state, h16, m.gate, m.beta, z16, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs, ld_y);
+                        if (!ran) { err = "prefill: STRATA_GDN_FP16: the recurrence does not take a call whose projections ran"; return false; }
+                    } else
+#endif
+                    {
                     if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
                     pt.mark(kPfGdnRec, cs);
                     if (fused_gdn) {
@@ -7824,6 +7868,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     else
                         gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
                                        ld_y);
+                    }
                     }
                     pt.mark(kPfGdnOut, cs);
 #ifdef STRATA_WITH_LOOP
@@ -13260,6 +13305,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                     ss_cur.flush_gdn_deferred_layer(gdn_index, cs);
                     float* state = ss_cur.gdn_state + (size_t) (gdn_index - ss_cur.gdn_ord0) * gdn_floats;
                     float* conv = state + (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads * (uint64_t) g.ssm_state_size;
+                    if (pf_gdn_fp16()) gdn_fp16_say(false, sl.n);
                     if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, sl.n, v.name("attn_qkv.weight"), err)) return false;
                     if (!native_proj(m.gemm, wg, m.mixed_h, m.z, sl.n, v.name("attn_gate.weight"), err)) return false;
                     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, sl.n, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
@@ -14772,6 +14818,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         ssp->flush_gdn_deferred_layer(gdn_index, cs);
                         float* state = ssp->gdn_state + (size_t) (gdn_index - ssp->gdn_ord0) * gdn_floats;
                         float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        if (pf_gdn_fp16()) gdn_fp16_say(false, T);
                         if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf)) return false;
                         if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, m.mixed_bf)) return false;
                         if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
