@@ -52,6 +52,14 @@ uint16_t to_bf16(float f) { uint32_t u; std::memcpy(&u, &f, 4); return (uint16_t
 float from_bf16(uint16_t v) { const uint32_t u = (uint32_t) v << 16; float f; std::memcpy(&f, &u, 4); return f; }
 bool same_bits(const std::vector<float>& a, const std::vector<float>& b) { return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * 4) == 0; }
 
+// the state as STRATA_PF_R16 keeps it: FP16 of a quarter of the value
+std::vector<uint16_t> to_r16(const std::vector<float>& R) {
+    std::vector<uint16_t> v(R.size());
+    for (size_t i = 0; i < R.size(); ++i) v[i] = __half_as_ushort(__float2half(0.25f * R[i]));
+    return v;
+}
+void round_to_r16(std::vector<float>& R) { for (float& v : R) v = 4.0f * __half2float(__float2half(0.25f * v)); }
+
 struct Inputs {
     int64_t T;
     std::vector<float> R, bo, Dm, w, shared, sg, inj, norm, down;
@@ -74,7 +82,7 @@ Inputs random_inputs(int64_t T, std::mt19937& rng) {
     return in;
 }
 
-struct Written { bool ran = false; std::vector<float> R, rs, inj, scales; std::vector<int8_t> codes; std::vector<uint16_t> xn; };
+struct Written { bool ran = false; std::vector<float> R, rs, inj, scales; std::vector<int8_t> codes; std::vector<uint16_t> xn, R16; };
 Written write_bf16(const Inputs& in, bool combine, cudaStream_t s) {
     const Dev<float> R(in.R), bo(in.bo), Dm(in.Dm), w(in.w), shared(in.shared), sg(in.sg), inj(in.inj), norm(in.norm);
     const Dev<int32_t> slot(in.slot);
@@ -88,18 +96,19 @@ Written write_bf16(const Inputs& in, bool combine, cudaStream_t s) {
     r.R = R.get(); r.rs = rs.get(); r.inj = out.get(); r.xn = xn.get();
     return r;
 }
-Written write_i8(const Inputs& in, bool combine, int wave, cudaStream_t s) {
+Written write_i8(const Inputs& in, bool combine, int wave, cudaStream_t s, bool r16 = false) {
+    const Dev<uint16_t> R16(to_r16(in.R));
     const Dev<float> R(in.R), bo(in.bo), Dm(in.Dm), w(in.w), shared(in.shared), sg(in.sg), inj(in.inj), norm(in.norm), down(in.down);
     const Dev<int32_t> slot(in.slot);
     const Dev<uint16_t> wi(in.w_inj);
     Dev<float> rs((size_t) (in.T * HC)), out((size_t) (in.T * HC)), scales((size_t) in.T);
     Dev<int8_t> codes(p::hc_codes_bytes(in.T, wave, D) + kGuard);
     Written r;
-    r.ran = p::gr_write_norm_rs_inject_i8(R.p, combine ? nullptr : bo.p, combine ? Dm.p : nullptr, combine ? slot.p : nullptr, combine ? w.p : nullptr, combine ? shared.p : nullptr,
-                                          combine ? sg.p : nullptr, inj.p, HC, norm.p, wi.p, down.p, kEps, rs.p, {codes.p, scales.p, wave}, out.p, in.T, s);
+    r.ran = p::gr_write_norm_rs_inject_i8(r16 ? (void*) R16.p : R.p, combine ? nullptr : bo.p, combine ? Dm.p : nullptr, combine ? slot.p : nullptr, combine ? w.p : nullptr, combine ? shared.p : nullptr,
+                                          combine ? sg.p : nullptr, inj.p, HC, norm.p, wi.p, down.p, kEps, rs.p, {codes.p, scales.p, wave}, out.p, in.T, s, r16);
     ck(cudaStreamSynchronize(s), "int8 write");
     ck(cudaGetLastError(), "launch");
-    r.R = R.get(); r.rs = rs.get(); r.inj = out.get(); r.scales = scales.get(); r.codes = codes.get();
+    r.R = R.get(); r.rs = rs.get(); r.inj = out.get(); r.scales = scales.get(); r.codes = codes.get(); r.R16 = R16.get();
     return r;
 }
 int8_t code_at(const Written& w, int wave, int64_t t, int64_t d) { return w.codes[(size_t) (((t / wave * (D / 16) + d / 16) * wave + t % wave) * 16 + d % 16)]; }
@@ -131,12 +140,35 @@ void check_write(int64_t T, bool combine, int wave, std::mt19937& rng, cudaStrea
     g_fail += !ok;
 }
 
-// one token with a value that is no number spoils its own scale and no other's
-void check_odd(float odd, const char* what, std::mt19937& rng, cudaStream_t s) {
+// a state in FP16 gives the bits that the same values in FP32 give, and is left as the FP16 of the FP32 state
+void check_r16(int64_t T, bool combine, int wave, std::mt19937& rng, cudaStream_t s) {
+    Inputs in = random_inputs(T, rng);
+    round_to_r16(in.R);
+    const Written a = write_i8(in, combine, wave, s), b = write_i8(in, combine, wave, s, true);
+    const bool ok = a.ran && b.ran && same_bits(a.rs, b.rs) && same_bits(a.inj, b.inj) && same_bits(a.scales, b.scales) && a.codes == b.codes && to_r16(a.R) == b.R16;
+    std::printf("write%s, state in FP16, T %4lld wave %d: %s\n", combine ? " and combine" : "", (long long) T, wave, ok ? "ok" : "FAIL");
+    g_fail += !ok;
+}
+
+// A value beyond FP16's range is stored as the largest finite one: an infinity would make the token's next scale a NaN
+void check_r16_range(std::mt19937& rng, cudaStream_t s) {
     Inputs in = random_inputs(30, rng);
-    const Written clean = write_i8(in, false, 20, s);
+    const size_t high = (size_t) (7 * D + 1234), low = (size_t) (9 * D + 3 * N + 77);
+    in.R[high] = 262000.0f; in.R[low] = -262000.0f;
+    in.inj[7 * HC] = in.inj[9 * HC + 3] = 1.0f;
+    in.bo[(size_t) (7 * N + 1234)] = 1e6f; in.bo[(size_t) (9 * N + 77)] = -1e6f;
+    const Written a = write_i8(in, false, 20, s), b = write_i8(in, false, 20, s, true);
+    const float up = __half2float(__ushort_as_half(b.R16[high])), down = __half2float(__ushort_as_half(b.R16[low]));
+    expect(a.ran && b.ran && std::fabs(a.R[high]) > 262080.0f && std::fabs(a.R[low]) > 262080.0f && up == std::copysign(65504.0f, a.R[high]) && down == std::copysign(65504.0f, a.R[low]),
+           "a state beyond FP16's range is kept at its largest value");
+}
+
+// one token with a value that is no number spoils its own scale and no other's
+void check_odd(float odd, const char* what, std::mt19937& rng, cudaStream_t s, bool r16 = false) {
+    Inputs in = random_inputs(30, rng);
+    const Written clean = write_i8(in, false, 20, s, r16);
     in.R[(size_t) (7 * D + 3 * N + 1234)] = odd;
-    const Written w = write_i8(in, false, 20, s);
+    const Written w = write_i8(in, false, 20, s, r16);
     bool ok = w.ran && std::isnan(w.scales[7]);
     for (int64_t t = 0; t < 30; ++t) ok &= t == 7 || w.scales[(size_t) t] == clean.scales[(size_t) t];
     // piece i of token t is at (t / 20 * D / 16 + i) * 20 + t % 20
@@ -216,6 +248,14 @@ void check_state(int64_t T, bool odd, std::mt19937& rng, cudaStream_t s) {
     expect(p::hc_state_factors(R.p, scales.p, r.p, T, f.p, s), odd ? "factors from a state with a NaN and an infinity" : "factors from the state");
     ck(cudaStreamSynchronize(s), "state factors");
     check_factors(in, rs, ratio, f.get());
+
+    round_to_r16(in.R);
+    const Dev<uint16_t> R16(to_r16(in.R));
+    const Dev<float> rounded(in.R);
+    Dev<float> g((size_t) (2 * D));
+    const bool ran = p::hc_state_factors(rounded.p, scales.p, r.p, T, f.p, s) && p::hc_state_factors(R16.p, scales.p, r.p, T, g.p, s, true);
+    ck(cudaStreamSynchronize(s), "state factors, FP16");
+    expect(ran && same_bits(f.get(), g.get()), "the same factors from the state in FP16");
 }
 
 // write, then multiply, as a prompt does; against the product in FP64 from the BF16 write's rows
@@ -307,6 +347,11 @@ int main() {
         for (const int wave : {12, 16, 20, 28}) check_write(65, combine, wave, rng, s);
         for (const int64_t T : {1, 19, 20, 21, 300}) check_write(T, combine, 20, rng, s);
     }
+    for (const bool combine : {false, true})
+        for (const int64_t T : {1, 21, 300}) check_r16(T, combine, 20, rng, s);
+    check_r16_range(rng, s);
+    check_odd(NAN, "a NaN in a state in FP16 spoils its own token's scale only", rng, s, true);
+    check_odd(INFINITY, "an infinity in a state in FP16 spoils its own token's scale only", rng, s, true);
     check_odd(NAN, "a NaN spoils its own token's scale only", rng, s);
     check_odd(INFINITY, "an infinity spoils its own token's scale only", rng, s);
     for (const int64_t T : {1, 63, 65, 200}) check_state(T, false, rng, s);

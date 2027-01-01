@@ -2555,16 +2555,16 @@ bool Gemm::bf16_i8(const uint16_t* X_bf16, const uint16_t* W_bf16, float* Y, int
 #endif
 }
 
-bool Gemm::hc_up_mix(int ggml_type, const void* W_blocks, const uint16_t* X_bf16, const float* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed_bf16,
-                     uint16_t* mixed_fp16, int64_t T, int64_t n_embd, int64_t branches, int64_t K) {
+bool Gemm::hc_up_mix(int ggml_type, const void* W_blocks, const uint16_t* X_bf16, const void* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed_bf16,
+                     uint16_t* mixed_fp16, int64_t T, int64_t n_embd, int64_t branches, int64_t K, bool r16) {
 #if !defined(__HIPCC__)
     if (two_pass() < 1 || branches != 4 || K != 256 || !strata::kernels::two_pass_dense_wins(T, branches * n_embd, K)) return false;
-    if (!strata::kernels::hc_up_mix_two_pass(ggml_type, W_blocks, X_bf16, R, rs, w_norm, mixed, mixed_bf16, mixed_fp16, T, n_embd, scratch_, (size_t) scratch_elems_ * sizeof(uint16_t), stream_))
+    if (!strata::kernels::hc_up_mix_two_pass(ggml_type, W_blocks, X_bf16, R, rs, w_norm, mixed, mixed_bf16, mixed_fp16, T, n_embd, scratch_, (size_t) scratch_elems_ * sizeof(uint16_t), stream_, r16))
         return false;
     if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);   // as in native_i8
     return true;
 #else
-    (void) ggml_type; (void) W_blocks; (void) X_bf16; (void) R; (void) rs; (void) w_norm; (void) mixed; (void) mixed_bf16; (void) mixed_fp16; (void) T; (void) n_embd; (void) branches; (void) K;
+    (void) ggml_type; (void) W_blocks; (void) X_bf16; (void) R; (void) rs; (void) w_norm; (void) mixed; (void) mixed_bf16; (void) mixed_fp16; (void) T; (void) n_embd; (void) branches; (void) K; (void) r16;
     return false;
 #endif
 }

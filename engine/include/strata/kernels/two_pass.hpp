@@ -44,11 +44,11 @@ bool native_dense_two_pass_codes(int ggml_type, const void* W, int64_t N, int64_
 /// The last two steps of a hyper-connection read in one: the gates Y = X W^T (native_dense_two_pass's product with N = 4 n_embd and K = 256), and
 /// mixed[t, d] = the mean over the four branches c of R[t, c, d] * rs[t, c] * w_norm[c, d] * sigmoid(Y[t, c, d]), the same bits as the two apart
 /// (but a gate under -87.3 gives 0, not a denormal).  The gates never go to memory, which for them alone is 4 n_embd floats a token, written and read.
-/// Each output may be null: FP32, its BF16 and its FP16 image.
+/// Each output may be null: FP32, its BF16 and its FP16 image.  r16: R holds FP16 of a quarter of the values (STRATA_PF_R16), not FP32.
 /// Covered: the weights' types and alignment as above, rs at 16 bytes too, n_embd a multiple of 32, X BF16 rows of 256, a scratch of
 /// native_dense_two_pass_scratch_bytes(T, 4 n_embd, 256).  False: not covered, nothing launched.
-bool hc_up_mix_two_pass(int ggml_type, const void* W, const uint16_t* X_bf16, const float* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed_bf16,
-                        uint16_t* mixed_fp16, int64_t T, int64_t n_embd, void* scratch, size_t scratch_bytes, void* stream);
+bool hc_up_mix_two_pass(int ggml_type, const void* W, const uint16_t* X_bf16, const void* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed_bf16,
+                        uint16_t* mixed_fp16, int64_t T, int64_t n_embd, void* scratch, size_t scratch_bytes, void* stream, bool r16 = false);
 
 /// Bytes of scratch native_expert_two_pass needs for `entries` entries of at most `groups` experts.
 size_t native_expert_two_pass_scratch_bytes(const NativeExpertLayout& L, int64_t groups, int64_t entries) noexcept;

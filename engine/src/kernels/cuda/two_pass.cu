@@ -285,9 +285,10 @@ __global__ void __launch_bounds__(TP_WAVES * 32, 1) tp_dot_kernel(const int4* __
 // The dot loop for 256 inputs, ending in the hyper-connections' mix (gr_mix_r, src/prefill/kernels.cu, whose arithmetic it repeats).  A tile holds the same
 // 32 values of all four branches, so a lane ends up with the four gates of one value and needs no other lane's.
 constexpr int TP_BRANCHES = 4;
+template <bool R16>
 __global__ void __launch_bounds__(TP_WAVES * 32, 1) tp_dot_mix_kernel(const int4* __restrict__ weights, const float* __restrict__ weight_scales,
                                                                        const int4* __restrict__ activations, const float* __restrict__ activation_scales,
-                                                                       const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w_norm,
+                                                                       const void* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w_norm,
                                                                        float* __restrict__ mixed, uint16_t* __restrict__ mixed_bf16, uint16_t* __restrict__ mixed_fp16,
                                                                        int n_embd, int T) {
     const int lane = threadIdx.x & 31, tile = blockIdx.x, d = 32 * tile + lane;
@@ -321,9 +322,11 @@ __global__ void __launch_bounds__(TP_WAVES * 32, 1) tp_dot_mix_kernel(const int4
     float x[TP_TOKENS][TP_BRANCHES], k[TP_BRANCHES], norm[TP_BRANCHES];
 #pragma unroll
     for (int j = 0; j < TP_TOKENS; ++j) {
-        const float* const state = R + (size_t) (t0 + min(j, n - 1)) * TP_BRANCHES * n_embd + d;   // tokens past the last read that one's
+        const size_t state = (size_t) (t0 + min(j, n - 1)) * TP_BRANCHES * n_embd + d;   // tokens past the last read that one's
 #pragma unroll
-        for (int c = 0; c < TP_BRANCHES; ++c) x[j][c] = state[c * n_embd];
+        for (int c = 0; c < TP_BRANCHES; ++c)
+            if constexpr (R16) x[j][c] = 4.0f * __half2float(static_cast<const __half*>(R)[state + c * n_embd]);
+            else x[j][c] = static_cast<const float*>(R)[state + c * n_embd];
     }
 #pragma unroll
     for (int c = 0; c < TP_BRANCHES; ++c) { k[c] = ws[32 * c]; norm[c] = w_norm[c * n_embd + d]; }
@@ -804,8 +807,8 @@ bool native_dense_two_pass_codes(int ggml_type, const void* W, int64_t N, int64_
     return true;
 }
 
-bool hc_up_mix_two_pass(int ggml_type, const void* W, const uint16_t* X_bf16, const float* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed_bf16,
-                        uint16_t* mixed_fp16, int64_t T, int64_t n_embd, void* scratch, size_t scratch_bytes, void* stream) {
+bool hc_up_mix_two_pass(int ggml_type, const void* W, const uint16_t* X_bf16, const void* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed_bf16,
+                        uint16_t* mixed_fp16, int64_t T, int64_t n_embd, void* scratch, size_t scratch_bytes, void* stream, bool r16) {
     constexpr int64_t K = TP_BLOCK, kTokens = TP_TOKENS * TP_WAVES;
     if ((ggml_type != 8 && ggml_type != 13 && ggml_type != 23) || T <= 0 || T > INT32_MAX / 2 || n_embd <= 0 || n_embd % 32 || n_embd / 32 > 65535) return false;
     if ((((uintptr_t) X_bf16 | (uintptr_t) W | (uintptr_t) rs | (uintptr_t) scratch) & 15u) != 0) return false;
@@ -820,8 +823,11 @@ bool hc_up_mix_two_pass(int ggml_type, const void* W, const uint16_t* X_bf16, co
     if (ggml_type == 8) tp_weights<8>(W, N, K, columns, w, ws, s, (int) n_embd);
     else if (ggml_type == 13) tp_weights<13>(W, N, K, columns, w, ws, s, (int) n_embd);
     else tp_weights<23>(W, N, K, columns, w, ws, s, (int) n_embd);
-    tp_dot_mix_kernel<<<dim3((unsigned) (n_embd / 32), (unsigned) ((T + kTokens - 1) / kTokens)), TP_WAVES * 32, 0, s>>>(w, ws, a, as, R, rs, w_norm, mixed, mixed_bf16, mixed_fp16,
-                                                                                                                         (int) n_embd, (int) T);
+    const auto run = [&](auto kernel) {
+        kernel<<<dim3((unsigned) (n_embd / 32), (unsigned) ((T + kTokens - 1) / kTokens)), TP_WAVES * 32, 0, s>>>(w, ws, a, as, R, rs, w_norm, mixed, mixed_bf16, mixed_fp16, (int) n_embd,
+                                                                                                                 (int) T);
+    };
+    if (r16) run(tp_dot_mix_kernel<true>); else run(tp_dot_mix_kernel<false>);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
         std::fprintf(stderr, "hc_up_mix_two_pass: %s\n", cudaGetErrorString(e));
         std::exit(1);

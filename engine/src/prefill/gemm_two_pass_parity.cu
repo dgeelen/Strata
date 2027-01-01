@@ -39,7 +39,7 @@ struct Case {
 };
 
 // Gemm::hc_up_mix at Qwen4-35B-A3B's shapes; `runs`: with the switch on
-int check_up_mix(strata::prefill::Gemm& gemm, int64_t T, int64_t branches, int64_t K, bool runs, const char* what, std::mt19937& rng, cudaStream_t s) {
+int check_up_mix(strata::prefill::Gemm& gemm, int64_t T, int64_t branches, int64_t K, bool runs, const char* what, std::mt19937& rng, cudaStream_t s, bool r16 = false) {
     const int64_t E = 2048;
     std::normal_distribution<float> nd;
     std::vector<uint8_t> w((size_t) (4 * E * K / 32 * 34));
@@ -62,8 +62,8 @@ int check_up_mix(strata::prefill::Gemm& gemm, int64_t T, int64_t branches, int64
     }
     ck(cudaDeviceSynchronize(), "inputs in place");
     // R stands in for the scales and the norm's weights too: any numbers do
-    const bool ran = gemm.hc_up_mix(8, W, X, R, R, R, Y[0], B[0], H[0], T, E, branches, K);
-    if (runs && !k::hc_up_mix_two_pass(8, W, X, R, R, R, Y[1], B[1], H[1], T, E, scr, need, s)) { std::printf("%s: no reference  FAIL\n", what); return 1; }
+    const bool ran = gemm.hc_up_mix(8, W, X, R, R, R, Y[0], B[0], H[0], T, E, branches, K, r16);
+    if (runs && !k::hc_up_mix_two_pass(8, W, X, R, R, R, Y[1], B[1], H[1], T, E, scr, need, s, r16)) { std::printf("%s: no reference  FAIL\n", what); return 1; }
     ck(cudaStreamSynchronize(s), "run");
     const auto same = [&](const void* a, const void* b, size_t bytes) {
         std::vector<uint8_t> p(bytes), q(bytes);
@@ -147,6 +147,7 @@ int main(int argc, char** argv) {
         cudaFree(W); cudaFree(X); cudaFree(Y); cudaFree(scr);
     }
     bad += check_up_mix(gemm, 768, 4, 256, !off, "the fewest tokens the rule takes", rng, s);
+    bad += check_up_mix(gemm, 768, 4, 256, !off, "the state in FP16", rng, s, true);
     bad += check_up_mix(gemm, 767, 4, 256, false, "too few tokens for the rule", rng, s);
     bad += check_up_mix(gemm, 768, 3, 256, false, "three branches", rng, s);
     bad += check_up_mix(gemm, 768, 4, 512, false, "512 inputs", rng, s);

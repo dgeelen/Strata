@@ -2211,7 +2211,7 @@ struct Prefill::Impl {
     std::vector<char> hc_ratios_made;
     bool hc_ratios_failed = false;
     // null: write BF16 instead
-    const float* hc_down_factors(int64_t layer, int half, const core::WeightRef* wd, const float* norm, const float* state, const float* scales, int64_t tokens) {
+    const float* hc_down_factors(int64_t layer, int half, const core::WeightRef* wd, const float* norm, const float* state, const float* scales, int64_t tokens, bool r16) {
         if (hc_ratios_failed) return nullptr;
         const size_t one = (size_t) D, halves = 2 * (size_t) g->n_layers, at = 2 * (size_t) layer + (size_t) half;
         if (hc_ratios == nullptr) {
@@ -2230,7 +2230,7 @@ struct Prefill::Impl {
             if (!gemm.codes_ratio(wd->hc_type, wd->hc_q8, wd->ne1, wd->ne0, norm, ratio)) return nullptr;
             hc_ratios_made[at] = 1;
         }
-        return hc_state_factors(state, scales, ratio, tokens, f, cs) ? f : nullptr;
+        return hc_state_factors(state, scales, ratio, tokens, f, cs, r16) ? f : nullptr;
     }
 #endif
     // OWN-I8 (STRATA_EXPERT_I8=1, native_expert_i8): kI8RecBytes of device memory - the group tables of one launch (blob pointers, row bounds, the
@@ -5446,7 +5446,7 @@ void hc_write_i8_say(bool ran, int64_t T) {   // once for each outcome; short ch
         std::fprintf(stderr, "prefill: hyper-connection writes leave int8 rows for the next read (STRATA_HC_WRITE_I8=1)\n");
     if (!ran && T >= 128 && !said_declined.exchange(true))
         std::fprintf(stderr, "prefill: STRATA_HC_WRITE_I8=1: a write for a chunk of %lld tokens left BF16 rows. It needs STRATA_HC_DP4A=1, STRATA_TWO_PASS, STRATA_PF_FUSE_INJECT=1 and room for its factors, and does not work with "
-                             "layer-major prompts, control vectors, STRATA_PF_R16 or experts' rows in FP16\n", (long long) T);
+                             "layer-major prompts, control vectors or experts' rows in FP16\n", (long long) T);
 }
 // STRATA_HC_DP4A=1: the hyper-connection read takes the int8 route only with STRATA_HC_Q8's copies to read, without
 // STRATA_PREFILL_BF16X2's low-order second operand (which asks for more precision than int8 activations keep), and without the
@@ -7509,9 +7509,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                 // where the int8 projection and gr_mix_r would follow each other, and nothing wants the gates themselves; the timer counts it all as the projection
-                if (!upmixed && hc_i8 && !gr_unfused() && !use_r16 && !r16_live && !m.lo16_lo && !m.mixed_bf_lo) {
+                if (!upmixed && hc_i8 && !gr_unfused() && !use_r16 && !m.lo16_lo && !m.mixed_bf_lo) {
                     const bool ct = g_cold.begin();
-                    upmixed = m.gemm.hc_up_mix(wu->hc_type, wu->hc_q8, m.lo16, m.R, m.grs, (const float*) wn->data, mixed_out, m.mixed_bf, m.mixed_h, T, N, HC, LR);
+                    upmixed = m.gemm.hc_up_mix(wu->hc_type, wu->hc_q8, m.lo16, m.R, m.grs, (const float*) wn->data, mixed_out, m.mixed_bf, m.mixed_h, T, N, HC, LR, r16_live);
                     if (ct && upmixed) g_cold.end("hc_up_mix", su, T, wu->ne1, wu->ne0);
                 }
 #endif
@@ -11456,16 +11456,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
                     // m.xn16 holds two bytes a value, so the int8 rows, a last wave's empty places and the scales fit in it
-                    if (hc_write_i8() && win && wdn && wdn->hc_q8 && wdn->ne0 == D && wdn->ne1 == LR && hc_dp4a() && pf_fuse_inject_mode() == 1 && ldx == D && !use_r16 && !r16_live &&
+                    if (hc_write_i8() && win && wdn && wdn->hc_q8 && wdn->ne0 == D && wdn->ne1 == LR && hc_dp4a() && pf_fuse_inject_mode() == 1 && ldx == D && !use_r16 &&
                         !(half == 1 && moe_combine_deferred && moe_combine_dm16)) {
                         const int wave = m.gemm.codes_wave(T, LR, D);
                         const size_t bytes = wave > 0 ? hc_codes_bytes(T, wave, D) : 0;
                         const float* const f = wave > 0 && bytes + (size_t) T * sizeof(float) <= (size_t) T * D * sizeof(uint16_t)
-                                                   ? m.hc_down_factors(nl, half == 0 ? 1 : 0, wdn, (const float*) wnn->data, m.R, m.grs, T) : nullptr;
+                                                   ? m.hc_down_factors(nl, half == 0 ? 1 : 0, wdn, (const float*) wnn->data, m.R, m.grs, T, r16_live) : nullptr;
                         const HcCodes to{reinterpret_cast<int8_t*>(m.xn16), reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(m.xn16) + bytes), wave};
                         const bool combine = half == 1 && moe_combine_deferred;
                         if (f != nullptr && gr_write_norm_rs_inject_i8(m.R, combine ? nullptr : m.bo, m.Dm, m.slot_dev, m.w, m.shared, m.sg, inj_cur, HC, (const float*) wnn->data,
-                                                                       (const uint16_t*) win->data, f + D, EPS, m.grs, to, inj_alt, T, m.cs)) {
+                                                                       (const uint16_t*) win->data, f + D, EPS, m.grs, to, inj_alt, T, m.cs, r16_live)) {
                             std::swap(inj_cur, inj_alt);
                             inj_ready = wrote = true;
                             xn_codes = to;

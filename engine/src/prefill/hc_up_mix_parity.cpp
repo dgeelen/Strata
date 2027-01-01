@@ -93,7 +93,15 @@ struct Buffers {   // the outputs with rows to spare, all ones, and what holds a
 };
 bool untouched(const std::vector<uint8_t>& v, size_t from = 0) { return std::all_of(v.begin() + (std::ptrdiff_t) from, v.end(), [](uint8_t b) { return b == 0xff; }); }
 
-void check(const Inputs& in, Which out, const char* what, cudaStream_t s) {
+// r16: the state as STRATA_PF_R16 keeps it, FP16 of a quarter of the value, against the two steps on the same values in FP32
+void check(Inputs in, Which out, const char* what, cudaStream_t s, bool r16 = false) {
+    std::vector<uint16_t> half(in.R.size());
+    for (size_t i = 0; r16 && i < half.size(); ++i) {
+        const __half h = __float2half(0.25f * in.R[i]);
+        half[i] = __half_as_ushort(h);
+        in.R[i] = 4.0f * __half2float(h);
+    }
+    uint16_t* const R16 = put(half);
     uint8_t* const W = put(in.w);
     uint16_t* const X = put(in.x);
     float *const R = put(in.R), *const rs = put(in.rs), *const norm = put(in.norm);
@@ -108,7 +116,7 @@ void check(const Inputs& in, Which out, const char* what, cudaStream_t s) {
     ck(cudaStreamSynchronize(s), "two steps");
     ck(cudaMemset(scratch, 0xff, need + kGuard), "scratch");
     ck(cudaDeviceSynchronize(), "in place");
-    ran &= k::hc_up_mix_two_pass(in.type, W, X, R, rs, norm, out == kNoFp32 ? nullptr : b.f32, out == kNoBf16 ? nullptr : b.bf16, out == kNoFp16 ? nullptr : b.fp16, in.T, N, scratch, need, s);
+    ran &= k::hc_up_mix_two_pass(in.type, W, X, r16 ? (const void*) R16 : R, rs, norm, out == kNoFp32 ? nullptr : b.f32, out == kNoBf16 ? nullptr : b.bf16, out == kNoFp16 ? nullptr : b.fp16, in.T, N, scratch, need, s, r16);
     ck(cudaStreamSynchronize(s), "one step");
     ck(cudaGetLastError(), "launch");
     const Out x = a.get(), y = b.get();
@@ -120,7 +128,7 @@ void check(const Inputs& in, Which out, const char* what, cudaStream_t s) {
     std::printf("%-9s type %2d T %4lld%s: %s%s%s%s\n", what, in.type, (long long) in.T, kWhich[out], ok ? "ok" : "FAIL", ran ? "" : ", not run",
                 same ? "" : ", other bits", inside && untouched(guard) ? "" : ", written past the end");
     g_fail += !ok;
-    cudaFree(W); cudaFree(X); cudaFree(R); cudaFree(rs); cudaFree(norm); cudaFree(scratch); cudaFree(gates);
+    cudaFree(W); cudaFree(X); cudaFree(R); cudaFree(R16); cudaFree(rs); cudaFree(norm); cudaFree(scratch); cudaFree(gates);
 }
 
 // What is not covered is refused before anything is written
@@ -167,6 +175,7 @@ int main() {
             const Inputs in = random_inputs(type, T, rng);
             check(in, kNoFp32, "random", s);
             check(in, kAll, "random", s);
+            check(in, kAll, "FP16 state", s, true);
         }
     for (const Which out : {kNoBf16, kNoFp16}) check(random_inputs(8, 40, rng), out, "random", s);
     {   // a token with an infinity, one with a NaN state and one whose gates are far beyond the sigmoid's range
@@ -175,6 +184,7 @@ int main() {
         in.R[(size_t) (9 * D + 3 * N + 100)] = NAN;
         for (int64_t i = 0; i < K; ++i) in.x[(size_t) (20 * K + i)] = i & 1 ? 0xc7c0 : 0x47c0;   // +-98,304
         check(in, kAll, "extremes", s);
+        check(in, kAll, "extremes, FP16 state", s, true);
     }
     check_refusals(rng, s);
     std::printf(g_fail ? "hc_up_mix_parity: %d FAILED\n" : "hc_up_mix_parity: ok\n", g_fail);

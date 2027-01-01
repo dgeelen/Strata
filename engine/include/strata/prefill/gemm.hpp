@@ -127,9 +127,9 @@ public:
     static constexpr int64_t kBf16I8MinTokens = 96;   // shorter calls take so little time that rounding their weight buys nothing worth having
 
     /// A hyper-connection read's up projection and mix in one (hc_up_mix_two_pass, two_pass.hpp), for calls whose product native_i8 would run in two passes: the
-    /// same bits as native_i8 and gr_mix_r.  False, with nothing launched, for the others.
-    bool hc_up_mix(int ggml_type, const void* W_blocks, const uint16_t* X_bf16, const float* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed_bf16,
-                   uint16_t* mixed_fp16, int64_t T, int64_t n_embd, int64_t branches, int64_t K);
+    /// same bits as native_i8 and gr_mix_r.  False, with nothing launched, for the others.  r16: as there.
+    bool hc_up_mix(int ggml_type, const void* W_blocks, const uint16_t* X_bf16, const void* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed_bf16,
+                   uint16_t* mixed_fp16, int64_t T, int64_t n_embd, int64_t branches, int64_t K, bool r16 = false);
 
     /// native_i8 from rows that are int8 already (native_dense_two_pass_codes, two_pass.hpp).  codes_wave: how many tokens a wave of the dot loop will take, which the
     /// rows' order depends on, or 0 when native_i8 would not run such a call in two passes.  The other two are two_pass.hpp's functions on this object's scratch and stream.
