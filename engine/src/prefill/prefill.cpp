@@ -2367,6 +2367,8 @@ struct Prefill::Impl {
         int32_t prev[2] = {-1, -1};
         std::string err;
         std::future<bool> f;
+        /// Waits for a gather nobody took: whoever fills host buffer 0 by another way than run_impl's calls this first.
+        void drop() { if (f.valid()) (void) f.get(); }
     } early;
 #endif
 };
@@ -2523,7 +2525,7 @@ void Prefill::reset() {
 void Prefill::release() {
     if (!impl_) return;
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
-    if (impl_->early.f.valid()) (void) impl_->early.f.get();   // STRATA_START_PRE: a gather nobody took still fills the buffers freed here
+    impl_->early.drop();   // STRATA_START_PRE: a gather nobody took still fills the buffers freed here
 #endif
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
@@ -5728,12 +5730,12 @@ void Prefill::prestart_ngram(const int64_t* tokens, int64_t n, int32_t prev0, in
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
     if (!impl_) return;
     Impl& m = *impl_;
-    if (m.early.f.valid()) (void) m.early.f.get();   // (one nobody took)
-    if (lane_ != 0 || n <= 0 || m.T <= 0 || m.borrowed || m.ss == nullptr || m.ss->meta_only || !m.ss->ple.ready() || m.ss->ple.table == nullptr ||
+    m.early.drop();
+    if (lane_ != 0 || n <= 0 || m.T_max <= 0 || m.ss == nullptr || m.ss->meta_only || !m.ss->ple.ready() || m.ss->ple.table == nullptr ||
         !(stage_lb_ <= 1 && (stage_le_ < 0 || 1 < stage_le_)) || m.ple_emb_host[0] == nullptr || m.ple_copied[0] == nullptr) return;
     const core::OnDevice on_device(m.device);
     if (cudaEventSynchronize(m.ple_copied[0]) != cudaSuccess) { (void) cudaGetLastError(); return; }   // its last upload has left the buffer
-    const int64_t T = std::min(n, m.T);
+    const int64_t T = std::min<int64_t>(n, m.T_max);
     if (m.ple_rows[0].size() < (size_t) T * strata::kernels::PLE_N_HEADS) return;
     m.early.tok.assign((size_t) T, 0);
     for (int64_t t = 0; t < T; ++t) m.early.tok[(size_t) t] = (int32_t) tokens[t];
@@ -6058,7 +6060,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const int64_t T0 = std::min(C, n);
         ple_early = ple_on && ple_pre && (int64_t) m.early.tok.size() >= T0 && m.early.prev[0] == prev0[0] && m.early.prev[1] == prev0[1];
         for (int64_t t = 0; ple_early && t < T0; ++t) ple_early = m.early.tok[(size_t) t] == (int32_t) tokens[t];
-        if (!ple_early) (void) m.early.f.get();   // (another prompt's: the buffers are free again)
+        if (!ple_early) m.early.drop();   // another prompt's: the buffers are free again
     }
 #endif
 
@@ -6379,12 +6381,29 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // layer 1 on, and gathering them here first left the GPU idle for the whole read (~0.4 s of a 32K prompt)
         if (ple_on && !ple_next.valid())
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
-            ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, &ple_send, &m, ple_pre, c0, b = ple_buf,
+            ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, &ple_send, &m, ple_pre, T, c0, b = ple_buf,
                                                        early = c0 == 0 && std::exchange(ple_early, false)] {
                 static const bool unpin = strata::core::r9700_pf_active() &&
                                           strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_PLE_UNPIN", true);
                 if (!unpin) strata::aux_cpus::pin_current_thread();
-                if (early && m.early.f.get()) return ple_send(c0, b, ple_next_err);
+                if (early && !m.early.f.get()) {
+                    std::fprintf(stderr, "prefill: STRATA_START_PRE: the n-gram rows could not be read before the run (%s), so the run reads them\n", m.early.err.c_str());
+                } else if (early) {
+                    static std::atomic<bool> said{false};
+                    if (!said.exchange(true)) std::fprintf(stderr, "prefill: the n-gram rows of a prompt's first chunk are read before its run starts (STRATA_START_PRE)\n");
+                    if (core::start_pre_check_on() && m.ple_compact[b] != 0) {
+                        std::fprintf(stderr, "prefill: STRATA_START_PRE=2: not checked, the rows are compact (STRATA_PLE_COMPACT)\n");
+                    } else if (core::start_pre_check_on()) {
+                        const std::vector<float> rows(m.ple_emb_host[b], m.ple_emb_host[b] + (size_t) (T * N));
+                        if (!ple_gather(c0, b, ple_next_err)) return false;
+                        if (std::memcmp(rows.data(), m.ple_emb_host[b], rows.size() * sizeof(float)) != 0) {
+                            ple_next_err = "prefill: STRATA_START_PRE=2: the rows read before the run are not this chunk's";
+                            return false;
+                        }
+                        std::fprintf(stderr, "prefill: STRATA_START_PRE=2: the rows of %lld tokens, read before the run, are right\n", (long long) T);
+                    }
+                    return ple_send(c0, b, ple_next_err);
+                }
                 return ple_gather(c0, b, ple_next_err) && (!ple_pre || ple_send(c0, b, ple_next_err));
             });
 #else
@@ -13171,6 +13190,9 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
         }
         gr_broadcast(m.emb, m.R, T_tot, cs);
 
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+        m.early.drop();
+#endif
         // 2. Gather PLE rows for all slices in order using each segment's own ple_prev[0..1].
         if (ple_on) {
             if (cudaEventSynchronize(m.ple_copied[0]) != cudaSuccess) {
@@ -13647,6 +13669,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     err.clear();
     Impl& m = *impl_;
     const core::OnDevice on_device(m.device);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    m.early.drop();
+#endif
     const core::ModelGeometry& g = *m.g;
     if (m.borrowed) m.pp_tracker.note_workspace_active();
     // the session of segment i on THIS stage: the segment's own (stage depth `depth`), else this stage's main session

@@ -13,6 +13,7 @@
 //   STRATA_START_MERGE=1   the last prompt tokens and the first answer token share one window, while every expert is in VRAM
 //   STRATA_START_MERGE=2   the same with experts in RAM too: the last bits then depend on which experts the card holds, as in any such window
 //   STRATA_START_PRE=1     work that needs only the prompt's token ids starts at once: the n-gram rows of the first chunk, the lookup index
+//   STRATA_START_PRE=2     the same, and the rows are gathered a second time and compared (a check of tokens and buffers: the table may answer from RAM)
 //   STRATA_START_TIMING=1  one line per request: where the time to the first token went
 #include <array>
 #include <atomic>
@@ -38,6 +39,10 @@ inline bool start_merge_from_ram_on() {
     return on;
 }
 inline bool start_pre_on() { static const bool on = start_switch("STRATA_START_PRE"); return on; }
+inline bool start_pre_check_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_START_PRE"); return v != nullptr && std::atoi(v) == 2; }();
+    return on;
+}
 inline bool start_timing_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_START_TIMING"); return v != nullptr && v[0] != '\0' && v[0] != '0'; }();
     return on;

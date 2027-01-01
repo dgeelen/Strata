@@ -33749,9 +33749,9 @@ int main(int argc, char** argv) {
             // STRATA_START_PRE: the n-gram rows of the first chunk depend on the token ids alone: gathered from now on, beside the saving and
             // restoring below.  A guess of where the read starts is enough: rows that do not fit it are gathered again as before.
 #ifdef STRATA_Q4_TP2
-            if (strata::core::start_pre_on() && o.batch == 0 && stages.empty() && !multi_gpu && !tp2_active && pf_parts.empty() && !geni && slot_source < 0 &&
+            if (strata::core::start_pre_on() && o.batch == 0 && stages.empty() && !multi_gpu && !tp2_active && !geni && slot_source < 0 &&
 #else
-            if (strata::core::start_pre_on() && o.batch == 0 && stages.empty() && !multi_gpu && pf_parts.empty() && !geni && slot_source < 0 &&
+            if (strata::core::start_pre_on() && o.batch == 0 && stages.empty() && !multi_gpu && !geni && slot_source < 0 &&
 #endif
                 !o.prefill_head_alias) {
                 const int64_t from = incoming || borrow ? taken.tokens : resume;

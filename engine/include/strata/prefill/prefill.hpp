@@ -318,7 +318,8 @@ public:
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
     /// STRATA_START_PRE: gathers the n-gram rows of the first chunk of a read that will start with `tokens` (at most `n` of them; `prev0`,
     /// `prev1`: the two tokens before, -1 for none) on a thread, now.  run() takes them when its first chunk is a prefix of these
-    /// tokens with the same two before it, and gathers its own otherwise.  Only where the prompt path has its own buffers.
+    /// tokens with the same two before it, and gathers its own otherwise.  Only host buffers are written, which the prompt path owns also
+    /// when its device buffers are lent by the expert cache.  STRATA_START_PRE=2: the run also gathers them itself and fails if they differ.
     void prestart_ngram(const int64_t* tokens, int64_t n, int32_t prev0, int32_t prev1);
 #endif
     /// SYCL: run eligible neighboring chunks together within this request's checkpoint bounds.
