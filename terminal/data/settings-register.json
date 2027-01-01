@@ -16946,6 +16946,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_EXPERT_ROWS16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 480,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "opt-in, CUDA only: the int8 expert kernels leave a prompt's expert rows in FP16, each in the first half of its place, for the write that sums them up. The CPU share's rows stay FP32. Needs STRATA_HC_WRITE_I8=1 with all that asks for, STRATA_PF_FUSE_COMBINE_WRITE=1 and the experts on the int8 kernels of one GPU (STRATA_EXPERT_I8=1); chunks of 128 tokens or more, not the last layer. Not bit-identical.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_EXPERT_SPLIT",
    "backends": [
     "sycl"

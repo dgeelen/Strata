@@ -23,6 +23,10 @@ __device__ __forceinline__ uint32_t bf16(float f) {
 __device__ __forceinline__ float4 widen(uint2 h) {
     return make_float4(__uint_as_float(h.x << 16), __uint_as_float(h.x & 0xffff0000u), __uint_as_float(h.y << 16), __uint_as_float(h.y & 0xffff0000u));
 }
+__device__ __forceinline__ float4 halves(uint2 h) {
+    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&h.x)), b = __half22float2(*reinterpret_cast<const __half2*>(&h.y));
+    return make_float4(a.x, a.y, b.x, b.y);
+}
 // The state R in its two forms: FP32, or FP16 of a quarter of the value (STRATA_PF_R16, gr_f32_to_r16 in kernels.cu), four values at a time
 template <bool R16>
 struct State {
@@ -34,9 +38,8 @@ template <>
 struct State<true> {
     using Four = uint2;
     __device__ __forceinline__ static float4 get(const Four& s) {
-        const uint2 h = s;
-        const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&h.x)), b = __half22float2(*reinterpret_cast<const __half2*>(&h.y));
-        return make_float4(4.0f * a.x, 4.0f * a.y, 4.0f * b.x, 4.0f * b.y);
+        const float4 v = halves(s);
+        return make_float4(4.0f * v.x, 4.0f * v.y, 4.0f * v.z, 4.0f * v.w);
     }
     // as r16_clamp_f16 in kernels.cu: an infinity would spoil the token's later scales.  A NaN stays one, which fminf and fmaxf would not leave it.
     __device__ __forceinline__ static float quarter(float v) {
@@ -72,11 +75,12 @@ __device__ __forceinline__ uint32_t code(float v, float inv) { return __float_as
 
 // A CUDA block is a token.  The scale of its int8 values is known only after the last branch, so a thread keeps its 32 normed values in registers until then, in BF16:
 // that is what the kernels storing BF16 leave behind, and half the registers.
-template <bool COMBINE, bool R16>
+template <bool COMBINE, bool R16, bool DM16>
 __global__ void __launch_bounds__(THREADS, 2) write_i8_kernel(void* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                                               const float* __restrict__ w, const float* __restrict__ shared, const float* __restrict__ sg, const float* __restrict__ inj,
                                                               int64_t inj_ld, const float* __restrict__ norm, const uint16_t* __restrict__ w_inj, const float* __restrict__ down, float eps,
-                                                              float* __restrict__ rs_out, int32_t* __restrict__ codes, float* __restrict__ scales, int wave, float* __restrict__ inj_out) {
+                                                              float* __restrict__ rs_out, int32_t* __restrict__ codes, float* __restrict__ scales, int wave, float* __restrict__ inj_out,
+                                                              int64_t rows16) {
     __shared__ float sh[WAVES];
     __shared__ __align__(16) float xs[N];
     __shared__ float gate[HC], share[KU], shared_gate, part[HC][WAVES];
@@ -96,9 +100,14 @@ __global__ void __launch_bounds__(THREADS, 2) write_i8_kernel(void* __restrict__
         for (int k = 0; k < PER; ++k) b[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
         for (int e = 0; e < KU; ++e) {
-            const float4* const d = reinterpret_cast<const float4*>(Dm + (int64_t) row[e] * N) + tid;
+            const float* const d = Dm + (int64_t) row[e] * N;
+            if (DM16 && row[e] < rows16) {
 #pragma unroll
-            for (int k = 0; k < PER; ++k) b[k] = scaled_add(d[k * THREADS], share[e], b[k]);
+                for (int k = 0; k < PER; ++k) b[k] = scaled_add(halves(reinterpret_cast<const uint2*>(d)[tid + k * THREADS]), share[e], b[k]);
+            } else {
+#pragma unroll
+                for (int k = 0; k < PER; ++k) b[k] = scaled_add(reinterpret_cast<const float4*>(d)[tid + k * THREADS], share[e], b[k]);
+            }
         }
         const float4* const d = reinterpret_cast<const float4*>(shared + t * N) + tid;
         const float g = shared_gate;
@@ -221,7 +230,7 @@ bool hc_state_factors(const void* R, const float* rs, const float* ratio, int64_
 
 bool gr_write_norm_rs_inject_i8(void* R, const float* bo, const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, const float* inj,
                                 int64_t inj_ld, const float* w_norm_next, const uint16_t* w_inj_next, const float* down, float eps, float* rs, const HcCodes& out,
-                                float* inj_next_out, int64_t T, void* stream, bool r16) {
+                                float* inj_next_out, int64_t T, void* stream, bool r16, int64_t rows16) {
     if (!kWidth) return false;
     if (T <= 0 || T > INT32_MAX / 2 || !R || !inj || !w_norm_next || !w_inj_next || !down || !rs || !out.codes || !out.scales || !inj_next_out) return false;
     if (out.wave != 12 && out.wave != 16 && out.wave != 20 && out.wave != 28) return false;
@@ -230,10 +239,11 @@ bool gr_write_norm_rs_inject_i8(void* R, const float* bo, const float* Dm, const
         ((uintptr_t) w_inj_next & 7u) != 0) return false;
     const auto run = [&](auto kernel) {
         kernel<<<(unsigned) T, THREADS, 0, (cudaStream_t) stream>>>(R, bo, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next, down, eps, rs, (int32_t*) out.codes, out.scales,
-                                                                   out.wave, inj_next_out);
+                                                                   out.wave, inj_next_out, rows16);
     };
-    if (r16) { if (bo) run(write_i8_kernel<false, true>); else run(write_i8_kernel<true, true>); }
-    else if (bo) run(write_i8_kernel<false, false>); else run(write_i8_kernel<true, false>);
+    if (bo) { if (r16) run(write_i8_kernel<false, true, false>); else run(write_i8_kernel<false, false, false>); }
+    else if (rows16 > 0) { if (r16) run(write_i8_kernel<true, true, true>); else run(write_i8_kernel<true, false, true>); }
+    else if (r16) run(write_i8_kernel<true, true, false>); else run(write_i8_kernel<true, false, false>);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) strata::core::exit_device_error("prefill gr_write_norm_rs_inject_i8", cudaGetErrorString(e));
     return true;
 }

@@ -61,6 +61,47 @@ struct Launch {
     int missing = -1;                // an expert without weights (a null pointer): it adds zeros
 };
 
+// `rows16` holds the FP16 of `rows`, at most its largest finite value, in the first half of every row, and its second half is still all ones
+bool same_as_halves(const std::vector<float>& rows, const std::vector<float>& rows16, int64_t width) {
+    for (size_t r = 0; r < rows.size() / (size_t) width; ++r) {
+        const uint16_t* const h = (const uint16_t*) &rows16[r * (size_t) width];
+        for (size_t i = 0; i < (size_t) width; ++i) {
+            const float f = rows[r * (size_t) width + i], got = __half2float(__ushort_as_half(h[i]));
+            if (std::isnan(f) ? !std::isnan(got) : got != __half2float(__float2half(std::clamp(f, -65504.0f, 65504.0f)))) return false;
+            if (h[(size_t) width + i] != 0xffff) return false;
+        }
+    }
+    return true;
+}
+
+// Rows to FP16 in place and back: only those asked for, NaNs kept, and what FP16 cannot hold at its largest value
+void check_rows(int64_t width, cudaStream_t s) {
+    constexpr int64_t kRows = 5;
+    std::mt19937 rng(3);
+    std::normal_distribution<float> nd;
+    std::vector<float> in((size_t) ((kRows + 1) * width)), out(in.size());
+    for (auto& v : in) v = nd(rng) * std::exp(3.0f * nd(rng));
+    const float odd[] = {1e6f, -1e6f, INFINITY, -INFINITY, NAN, 65504.0f, 65519.0f, 1e-7f, -0.0f};
+    for (size_t i = 0; i < std::size(odd); ++i) in[(size_t) width + 30 * i] = odd[i];
+    float* const R = up(in);
+    ck(cudaDeviceSynchronize(), "inputs in place");   // a copy from ordinary memory may return before the card has it all
+    bool ok = k::expert_rows_convert(R, kRows, width, true, s);
+    ck(cudaStreamSynchronize(s), "to FP16");
+    ck(cudaMemcpy(out.data(), R, out.size() * 4, cudaMemcpyDeviceToHost), "back");
+    const auto want = [&](float f) { return __half2float(__float2half(std::clamp(f, -65504.0f, 65504.0f))); };
+    const auto same = [](float a, float b) { return std::isnan(a) ? std::isnan(b) : a == b && std::signbit(a) == std::signbit(b); };
+    for (int64_t r = 0; r < kRows; ++r)
+        for (int64_t i = 0; i < width; ++i) ok &= same(want(in[(size_t) (r * width + i)]), __half2float(__ushort_as_half(((const uint16_t*) &out[(size_t) (r * width)])[i])));
+    ok &= k::expert_rows_convert(R, kRows, width, false, s);
+    ck(cudaStreamSynchronize(s), "to FP32");
+    ck(cudaMemcpy(out.data(), R, out.size() * 4, cudaMemcpyDeviceToHost), "back");
+    for (size_t i = 0; i < in.size(); ++i) ok &= same(i < (size_t) (kRows * width) ? want(in[i]) : in[i], out[i]);
+    ok &= !k::expert_rows_convert(R, 0, width, true, s) && !k::expert_rows_convert(R, 1, width - 32, true, s) && !k::expert_rows_convert(R, 1, 8448, true, s);
+    std::printf("rows of %lld to FP16 and back: %s\n", (long long) width, ok ? "ok" : "FAIL");
+    g_fail += !ok;
+    cudaFree(R);
+}
+
 void check(const Launch& c, double limit, std::mt19937& rng, cudaStream_t s) {
     const k::NativeExpertLayout L = k::native_expert_layout(kIq4xs, kIq4xs, c.H, c.FF);
     const int G = (int) c.sizes.size(), blobs = std::min(G, 3), tokens = 64;
@@ -125,6 +166,15 @@ void check(const Launch& c, double limit, std::mt19937& rng, cudaStream_t s) {
     }
     if (!ran) { std::printf("  not run\n"); fail = true; }
     if (std::memcmp(first.data(), y.data(), out * 4) != 0) { std::printf("  a second run gave other bits\n"); fail = true; }
+
+    // the same as FP16: each row in the first half of its place, and nothing past it
+    ck(cudaMemset(Y, 0xff, out * 4), "Y NaN");
+    ck(cudaDeviceSynchronize(), "in place");
+    fail |= !k::native_expert_two_pass(L, P, S, N, D, K, G, std::max(entries, 1), XQ, scr, need, Y, s, true);
+    ck(cudaStreamSynchronize(s), "run, FP16");
+    std::vector<float> y16(out);
+    ck(cudaMemcpy(y16.data(), Y, out * 4, cudaMemcpyDeviceToHost), "Y back");
+    if (!same_as_halves(y, y16, c.H)) { std::printf("  other rows in FP16\n"); fail = true; }
 
     // the reference
     const int64_t FF = c.FF, H = c.H;
@@ -244,6 +294,7 @@ int main() {
     check({2048, 512, {20, 3}, 0, 0, -1, "every code at its largest", 0.0f, 0, true}, kLimit, rng, s);
     check({2048, 512, {20, 40, 3}, 0, 0, -1, "an expert without weights", 0.0f, 0, false, 1}, kLimit, rng, s);
     check({512, 512, {300, 300}, 0, 0, 5, "the same, with a NaN token", std::numeric_limits<float>::quiet_NaN(), 0, false, 1}, kLimit, rng, s);
+    for (const int64_t width : {256, 2048, 8192}) check_rows(width, s);
     check_refusals(s);
     std::printf(g_fail ? "native_expert_two_pass_parity: %d FAILED\n" : "native_expert_two_pass_parity: ok\n", g_fail);
     return g_fail ? 1 : 0;

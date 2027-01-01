@@ -132,7 +132,7 @@ int main() {
             if (!ok) y.clear();
             return y;
         };
-        const auto run = [&](auto&& up) { return g8::run(L, g, order.data(), off.data(), cnt.data(), up, rec, I, S, XQ, GU, 2 * FF, Y, H, s, nullptr, nullptr, false, total, c.on); };
+        const auto run = [&](auto&& up, bool out16 = false) { return g8::run(L, g, order.data(), off.data(), cnt.data(), up, rec, I, S, XQ, GU, 2 * FF, Y, H, s, nullptr, nullptr, false, total, c.on, out16); };
         const auto got = result([&] { return run(upload); });
         std::vector<uint8_t> past(gu_bytes - total);
         ck(cudaMemcpy(past.data(), (const uint8_t*) GU + total, past.size(), cudaMemcpyDeviceToHost), "past the scratch");
@@ -166,12 +166,60 @@ int main() {
         // a record that does not reach the device between two parts is an error, not a result
         int uploads = 0;
         const bool stops = c.parts < 2 || part_rows(c.parts).size() < 2 || result([&] { return run([&](const void* h, size_t n) { return ++uploads == 1 && upload(h, n); }); }).empty();
-        const bool ok = !got.empty() && got == want && told_apart && sized && inside && stops;
-        std::printf("%s: want %s%d  %s%s%s%s%s\n", c.what, c.parts ? "two passes, launches: " : "one pass, launches: ", std::max(c.parts, 1), ok ? "ok" : "FAIL",
+        // the same rows as FP16, each in the first half of its place
+        const auto halves = result([&] { return run(upload, true); });
+        bool rows16 = !halves.empty();
+        for (size_t r = 0; rows16 && r < (size_t) rows; ++r) {
+            const bool mine = r >= (size_t) row[(size_t) c.first];
+            const uint16_t* const h = (const uint16_t*) &halves[r * H];
+            for (size_t i = 0; i < (size_t) H; ++i) {
+                float f;
+                std::memcpy(&f, &want[r * H + i], 4);
+                rows16 &= mine ? h[i] == __half_as_ushort(__float2half(std::clamp(f, -65504.0f, 65504.0f))) : halves[r * H + i] == 0xffffffffu;
+            }
+        }
+        const bool ok = !got.empty() && got == want && told_apart && sized && inside && stops && rows16;
+        std::printf("%s: want %s%d  %s%s%s%s%s%s\n", c.what, c.parts ? "two passes, launches: " : "one pass, launches: ", std::max(c.parts, 1), ok ? "ok" : "FAIL",
                     told_apart ? "" : " (the ways to run it are alike)", sized ? "" : " (the scratch holds fewer parts)", inside ? "" : " (written past the scratch)",
-                    stops ? "" : " (a failed upload went unseen)");
+                    stops ? "" : " (a failed upload went unseen)", rows16 ? "" : " (other rows in FP16)");
         bad += !ok;
         cudaFree(I); cudaFree(S); cudaFree(GU); cudaFree(Y); cudaFree(own);
+    }
+    {   // the few-rows route, whose kernels know FP32 only: its FP16 rows are the FP16 of its FP32 rows
+        constexpr int kRows = 15;
+        std::vector<int32_t> order(5), off(5), ident(kRows), src(kRows);
+        const std::vector<int32_t> cnt(5, 3);
+        std::iota(order.begin(), order.end(), 0);
+        std::iota(ident.begin(), ident.end(), 0);
+        for (int e = 0; e < 5; ++e) off[(size_t) e] = 3 * e;
+        for (auto& t : src) t = (int32_t) (rng() % kTokens);
+        int32_t *const I = dev(ident.size(), ident.data()), *const S = dev(src.size(), src.data());
+        const size_t total = k::native_expert_scratch_bytes(kRows, FF);
+        float *const GU = (float*) dev<uint8_t>(total), *const Y = dev<float>((size_t) kRows * H);
+        uint8_t* const xq = dev<uint8_t>((size_t) kTokens * H / 32 * 36);
+        k::quantize_q8_1_rows(X, kTokens, H, xq, s);
+        g8::Group g;
+        for (int e = 0; e < 5; ++e) g.add((size_t) e, W + L.bytes * (size_t) e);
+        const auto upload = [&](const void* h, size_t n) { return k::native_expert_i8_put_record(rec, h, n, s); };
+        std::vector<float> rows[2];
+        bool ok = true;
+        for (const bool out16 : {false, true}) {
+            ok &= g8::run(L, g, order.data(), off.data(), cnt.data(), upload, rec, I, S, xq, GU, 2 * FF, Y, H, s, nullptr, nullptr, true, total, true, out16);
+            ck(cudaStreamSynchronize(s), "few rows");
+            rows[out16].resize((size_t) kRows * H);
+            ck(cudaMemcpy(rows[out16].data(), Y, rows[out16].size() * 4, cudaMemcpyDeviceToHost), "few rows back");
+        }
+        bool some = false;
+        for (size_t r = 0; r < (size_t) kRows; ++r)
+            for (size_t i = 0; i < (size_t) H; ++i) {
+                const float f = rows[0][r * H + i];
+                some |= f != 0.0f;
+                ok &= ((const uint16_t*) &rows[1][r * H])[i] == __half_as_ushort(__float2half(std::clamp(f, -65504.0f, 65504.0f)));
+            }
+        ok &= some;
+        std::printf("the few-rows route in FP16: %s\n", ok ? "ok" : "FAIL");
+        bad += !ok;
+        cudaFree(I); cudaFree(S); cudaFree(GU); cudaFree(Y); cudaFree(xq);
     }
     std::printf(bad ? "i8_group_two_pass_parity: %d FAILED\n" : "i8_group_two_pass_parity: ok\n", bad);
     return bad ? 1 : 0;

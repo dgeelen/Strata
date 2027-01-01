@@ -26,10 +26,11 @@ bool hc_state_factors(const void* R, const float* rs, const float* ratio, int64_
 /// What gr_write_norm_rs_inject does (`bo` given), or gr_combine_f32_write_norm_rs_inject (`bo` null, then Dm, slot, w, shared and sg): R, rs and inj_next_out get the
 /// same bits.  In the place of its BF16 rows xn: codes * scale = xn * down, to within half a step, the largest of a token being 127; `down` is one factor a column.
 /// A token with an infinite or NaN value gets a NaN scale.  r16: R as above; all else is made from the new state before it is rounded to FP16.
+/// rows16: the rows of Dm below this one hold FP16 in their first half (two_pass.hpp).
 /// Covered: Qwen4's width (four branches of 2,048) and 8 experts a token, R, bo, Dm, shared, w_norm_next, down and codes aligned to 16 bytes, w_inj_next to 8, a wave of
 /// 12, 16, 20 or 28.  False: not covered, nothing launched.
 bool gr_write_norm_rs_inject_i8(void* R, const float* bo, const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, const float* inj,
                                 int64_t inj_ld, const float* w_norm_next, const uint16_t* w_inj_next, const float* down, float eps, float* rs, const HcCodes& out,
-                                float* inj_next_out, int64_t T, void* stream, bool r16 = false);
+                                float* inj_next_out, int64_t T, void* stream, bool r16 = false, int64_t rows16 = 0);
 
 }  // namespace strata::prefill

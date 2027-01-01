@@ -64,12 +64,13 @@ struct Group {
 /// `ids_identity` from there; H as q8_1 lives in the group's own rows of `gu_scratch` (`scratch_bytes_per_row` bytes a row).  `off` / `cnt` are the layer's
 /// first row and row count of every expert id, `order` its experts in launch order.  `two_pass` (STRATA_TWO_PASS=2) lets a launch take the kernels of
 /// two_pass.hpp where they are faster: as one launch, or as the fewest parts of about as many experts each (at most kTwoPassParts) that fit `gu_total_bytes`, the size of the layer's whole
-/// `gu_scratch`.  `x_q8_1`: the layer's tokens as the kernels' activation image.
+/// `gu_scratch`.  `x_q8_1`: the layer's tokens as the kernels' activation image.  `out16`: the rows of `dm`
+/// hold FP16 in their first half instead of FP32 (two_pass.hpp).
 /// False when the record cannot be made (no rows, a scratch too small for them, the upload failed), or when a part is declined after others have run; `rows` / `experts` report the group.
 template <class Upload>
 bool run(const strata::kernels::NativeExpertLayout& L, const Group& g, const int32_t* order, const int32_t* off, const int32_t* cnt, Upload&& upload,
          uint8_t* rec_dev, const int32_t* ids_identity, const int32_t* src_dev, const void* x_q8_1, float* gu_scratch, int64_t gu_row_floats,
-         float* dm, int64_t dm_row_floats, void* stream, int64_t* rows = nullptr, int* experts = nullptr, bool few = false, size_t gu_total_bytes = 0, bool two_pass = false) {
+         float* dm, int64_t dm_row_floats, void* stream, int64_t* rows = nullptr, int* experts = nullptr, bool few = false, size_t gu_total_bytes = 0, bool two_pass = false, bool out16 = false) {
     const size_t a = g.j0 + (size_t) g.first, b = g.j0 + (size_t) g.n;
     const int ne = (int) (b - a);
     const int64_t r0 = off[(size_t) order[a]];
@@ -95,7 +96,7 @@ bool run(const strata::kernels::NativeExpertLayout& L, const Group& g, const int
         if (nr <= 0 || strata::kernels::native_expert_scratch_bytes(nr, L.n_ff) > gu_total_bytes || !upload((const void*) rec_h, kRecBytes)) return false;
         strata::kernels::native_expert_grouped(L, (const unsigned long long*) rec_dev, (const int32_t*) (rec_dev + kRecStart), (const int32_t*) (rec_dev + kRecN),
                                                ids_identity, src_dev + r0, ne, nr, x_q8_1, (void*) gu_scratch, dm + r0 * dm_row_floats, stream);
-        return true;
+        return !out16 || strata::kernels::expert_rows_convert(dm + r0 * dm_row_floats, nr, dm_row_floats, true, stream);
     }
     // STRATA_TWO_PASS=2: a launch of enough tokens an expert unpacks its weights and activations first (two_pass.hpp).  It takes the scratch from its start, as
     // the few-rows route does, and leaves nothing in it that a later launch reads.  Its loads need blobs at 16 bytes, which only the host can still tell
@@ -126,7 +127,7 @@ bool run(const strata::kernels::NativeExpertLayout& L, const Group& g, const int
             std::memcpy(part + kRecN, &count, 4);
             if (!upload((const void*) part, kRecBytes)) return false;
             if (!strata::kernels::native_expert_two_pass(L, (const unsigned long long*) rec_dev, (const int32_t*) (rec_dev + kRecStart), (const int32_t*) (rec_dev + kRecN),
-                                                         ids_identity, src_dev + row, count, n_rows, x_q8_1, (void*) gu_scratch, gu_total_bytes, dm + row * dm_row_floats, stream)) {
+                                                         ids_identity, src_dev + row, count, n_rows, x_q8_1, (void*) gu_scratch, gu_total_bytes, dm + row * dm_row_floats, stream, out16)) {
                 if (ran) return false;
                 declined = true;
             }
@@ -139,7 +140,7 @@ bool run(const strata::kernels::NativeExpertLayout& L, const Group& g, const int
         return false;
     strata::kernels::native_expert_i8(L, (const unsigned long long*) rec_dev, (const int32_t*) (rec_dev + kRecStart), (const int32_t*) (rec_dev + kRecN),
                                       ids_identity, src_dev + r0, ne, nr, x_q8_1, (void*) (gu_scratch + r0 * gu_row_floats), dm + r0 * dm_row_floats, stream);
-    return true;
+    return !out16 || strata::kernels::expert_rows_convert(dm + r0 * dm_row_floats, nr, dm_row_floats, true, stream);
 }
 
 }  // namespace strata::prefill::i8grp

@@ -660,8 +660,26 @@ __global__ void tp_expert_weights_kernel(TpExperts c) {
     if (b == 0) (GU ? c.ws_gu : c.ws_down)[(size_t) (g * groups + r) * TP_ROWS + row] = top;
 }
 
+// FP16, at most the largest finite value, as the fused kernels store expert rows (moe_fused_iq.cu); but a NaN stays one
+__device__ __forceinline__ __half tp_half(float f) { return __float2half(f > 65504.0f ? 65504.0f : f < -65504.0f ? -65504.0f : f); }
+
+// A row between its two forms, in place: a CUDA block is a row and holds it in registers while it writes
+constexpr int TP_ROW_PER = 8;
+template <bool TO16>
+__global__ void tp_rows_kernel(float* rows, int n_embd) {
+    float* const row = rows + (size_t) blockIdx.x * n_embd;
+    const int n = blockDim.x;
+    float v[TP_ROW_PER];
+#pragma unroll
+    for (int i = 0; i < TP_ROW_PER; ++i) v[i] = TO16 ? row[threadIdx.x + i * n] : __half2float(reinterpret_cast<const __half*>(row)[threadIdx.x + i * n]);
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < TP_ROW_PER; ++i)
+        if constexpr (TO16) reinterpret_cast<__half*>(row)[threadIdx.x + i * n] = tp_half(v[i]); else row[threadIdx.x + i * n] = v[i];
+}
+
 // tp_dot_kernel for a launch.  Gate and up end in the hidden features, which tp_hidden_kernel makes int8 for down.
-template <bool GU>
+template <bool GU, bool OUT16>
 __global__ void __launch_bounds__(TP_WAVES * 32, 1) tp_expert_dot_kernel(TpExperts c) {
     constexpr int TOKENS = TP_EXPERT_TOKENS;
     const int nb = (GU ? c.n_embd : c.n_ff) / TP_BLOCK, groups = (GU ? 2 * c.n_ff : c.n_embd) / TP_ROWS, lane = threadIdx.x & 31, n = *c.n, total = c.group[n];
@@ -709,9 +727,13 @@ __global__ void __launch_bounds__(TP_WAVES * 32, 1) tp_expert_dot_kernel(TpExper
                 o[0] = tp_bf16(v[0] / (1.0f + __expf(-v[0])) * v[2]);
                 o[32] = tp_bf16(v[1] / (1.0f + __expf(-v[1])) * v[3]);
             } else {
-                float* const o = c.out + (size_t) c.dst[e0 + j] * c.n_embd + r * TP_ROWS + lane;
+                float* const row = c.out + (size_t) c.dst[e0 + j] * c.n_embd;
+                const int at = r * TP_ROWS + lane;
 #pragma unroll
-                for (int i = 0; i < 4; ++i) o[32 * i] = missing ? 0.0f : v[i];
+                for (int i = 0; i < 4; ++i) {
+                    const float f = missing ? 0.0f : v[i];
+                    if constexpr (OUT16) reinterpret_cast<__half*>(row)[at + 32 * i] = tp_half(f); else row[at + 32 * i] = f;
+                }
             }
         }
 }
@@ -840,9 +862,21 @@ size_t native_expert_two_pass_scratch_bytes(const NativeExpertLayout& L, int64_t
     return tp_experts_layout(L, groups, entries, nullptr, c);
 }
 
+bool expert_rows_convert(float* rows, int64_t n_rows, int64_t n_embd, bool to16, void* stream) {
+    const int64_t threads = n_embd / TP_ROW_PER;
+    if (!rows || n_rows <= 0 || n_rows > INT32_MAX || n_embd <= 0 || n_embd % (32 * TP_ROW_PER) || threads > 1024) return false;
+    if (to16) tp_rows_kernel<true><<<(unsigned) n_rows, (unsigned) threads, 0, (cudaStream_t) stream>>>(rows, (int) n_embd);
+    else tp_rows_kernel<false><<<(unsigned) n_rows, (unsigned) threads, 0, (cudaStream_t) stream>>>(rows, (int) n_embd);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        std::fprintf(stderr, "expert_rows_convert: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+
 bool native_expert_two_pass(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                             const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1, void* scratch, size_t scratch_bytes, float* out,
-                            void* stream) {
+                            void* stream, bool out16) {
     if (L.gu_type != 23 || L.d_type != 23 || L.gu_nib || L.had_block || L.tail_off) return false;
     if (cap_groups <= 0 || cap_entries <= 0 || L.n_embd <= 0 || L.n_ff <= 0 || L.n_embd % TP_BLOCK || L.n_ff % TP_BLOCK) return false;
     if (L.n_embd / TP_BLOCK > TP_MAX_EXPERT_BLOCKS || L.n_ff / TP_BLOCK > TP_MAX_EXPERT_BLOCKS) return false;
@@ -862,9 +896,10 @@ bool native_expert_two_pass(const NativeExpertLayout& L, const unsigned long lon
     const auto sets = [](int64_t row_blocks) { return std::max<int64_t>(1, TP_WAVES / row_blocks); };   // how many times 32 rows a CUDA block unpacks
     tp_expert_weights_kernel<true><<<(unsigned) ((cap_groups * gu_rows * 4 + sets(nb) - 1) / sets(nb)), (unsigned) (sets(nb) * nb * 32), 0, s>>>(c);
     tp_expert_weights_kernel<false><<<(unsigned) ((cap_groups * d_rows * 4 + sets(hb) - 1) / sets(hb)), (unsigned) (sets(hb) * hb * 32), 0, s>>>(c);
-    tp_expert_dot_kernel<true><<<blocks(tokens * gu_rows), TP_WAVES * 32, 0, s>>>(c);
+    tp_expert_dot_kernel<true, false><<<blocks(tokens * gu_rows), TP_WAVES * 32, 0, s>>>(c);
     tp_hidden_kernel<<<(unsigned) cap_entries, (unsigned) hb * 32, 0, s>>>(c);
-    tp_expert_dot_kernel<false><<<blocks(tokens * d_rows), TP_WAVES * 32, 0, s>>>(c);
+    if (out16) tp_expert_dot_kernel<false, true><<<blocks(tokens * d_rows), TP_WAVES * 32, 0, s>>>(c);
+    else tp_expert_dot_kernel<false, false><<<blocks(tokens * d_rows), TP_WAVES * 32, 0, s>>>(c);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
         std::fprintf(stderr, "native_expert_two_pass: %s\n", cudaGetErrorString(e));
         std::exit(1);

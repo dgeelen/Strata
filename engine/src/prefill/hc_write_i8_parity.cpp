@@ -96,7 +96,7 @@ Written write_bf16(const Inputs& in, bool combine, cudaStream_t s) {
     r.R = R.get(); r.rs = rs.get(); r.inj = out.get(); r.xn = xn.get();
     return r;
 }
-Written write_i8(const Inputs& in, bool combine, int wave, cudaStream_t s, bool r16 = false) {
+Written write_i8(const Inputs& in, bool combine, int wave, cudaStream_t s, bool r16 = false, int64_t rows16 = 0) {
     const Dev<uint16_t> R16(to_r16(in.R));
     const Dev<float> R(in.R), bo(in.bo), Dm(in.Dm), w(in.w), shared(in.shared), sg(in.sg), inj(in.inj), norm(in.norm), down(in.down);
     const Dev<int32_t> slot(in.slot);
@@ -105,7 +105,7 @@ Written write_i8(const Inputs& in, bool combine, int wave, cudaStream_t s, bool 
     Dev<int8_t> codes(p::hc_codes_bytes(in.T, wave, D) + kGuard);
     Written r;
     r.ran = p::gr_write_norm_rs_inject_i8(r16 ? (void*) R16.p : R.p, combine ? nullptr : bo.p, combine ? Dm.p : nullptr, combine ? slot.p : nullptr, combine ? w.p : nullptr, combine ? shared.p : nullptr,
-                                          combine ? sg.p : nullptr, inj.p, HC, norm.p, wi.p, down.p, kEps, rs.p, {codes.p, scales.p, wave}, out.p, in.T, s, r16);
+                                          combine ? sg.p : nullptr, inj.p, HC, norm.p, wi.p, down.p, kEps, rs.p, {codes.p, scales.p, wave}, out.p, in.T, s, r16, rows16);
     ck(cudaStreamSynchronize(s), "int8 write");
     ck(cudaGetLastError(), "launch");
     r.R = R.get(); r.rs = rs.get(); r.inj = out.get(); r.scales = scales.get(); r.codes = codes.get(); r.R16 = R16.get();
@@ -147,6 +147,26 @@ void check_r16(int64_t T, bool combine, int wave, std::mt19937& rng, cudaStream_
     const Written a = write_i8(in, combine, wave, s), b = write_i8(in, combine, wave, s, true);
     const bool ok = a.ran && b.ran && same_bits(a.rs, b.rs) && same_bits(a.inj, b.inj) && same_bits(a.scales, b.scales) && a.codes == b.codes && to_r16(a.R) == b.R16;
     std::printf("write%s, state in FP16, T %4lld wave %d: %s\n", combine ? " and combine" : "", (long long) T, wave, ok ? "ok" : "FAIL");
+    g_fail += !ok;
+}
+
+// expert rows in FP16, in the first half of their places, below row `rows16` and FP32 from there on: the same bits as from FP32 rows with those values
+void check_rows16(int64_t T, int64_t rows16, bool r16, std::mt19937& rng, cudaStream_t s) {
+    Inputs in = random_inputs(T, rng);
+    round_to_r16(in.R);
+    Inputs half = in;
+    for (int64_t r = 0; r < rows16; ++r) {
+        uint16_t* const h = (uint16_t*) &half.Dm[(size_t) (r * N)];
+        for (int64_t i = 0; i < N; ++i) {
+            const __half v = __float2half(in.Dm[(size_t) (r * N + i)]);
+            in.Dm[(size_t) (r * N + i)] = __half2float(v);
+            h[i] = __half_as_ushort(v);   // behind what is still to be read
+        }
+        std::fill(h + N, h + 2 * N, (uint16_t) 0x7e00);
+    }
+    const Written a = write_i8(in, true, 20, s, r16), b = write_i8(half, true, 20, s, r16, rows16);
+    const bool ok = a.ran && b.ran && same_bits(a.rs, b.rs) && same_bits(a.inj, b.inj) && same_bits(a.scales, b.scales) && a.codes == b.codes && (r16 ? a.R16 == b.R16 : same_bits(a.R, b.R));
+    std::printf("write and combine, %lld of %lld expert rows in FP16, state in %s: %s\n", (long long) rows16, (long long) (T * KU), r16 ? "FP16" : "FP32", ok ? "ok" : "FAIL");
     g_fail += !ok;
 }
 
@@ -350,6 +370,8 @@ int main() {
     for (const bool combine : {false, true})
         for (const int64_t T : {1, 21, 300}) check_r16(T, combine, 20, rng, s);
     check_r16_range(rng, s);
+    for (const bool r16 : {false, true})
+        for (const int64_t rows16 : {1, 100, 167, 168}) check_rows16(21, rows16, r16, rng, s);
     check_odd(NAN, "a NaN in a state in FP16 spoils its own token's scale only", rng, s, true);
     check_odd(INFINITY, "an infinity in a state in FP16 spoils its own token's scale only", rng, s, true);
     check_odd(NAN, "a NaN spoils its own token's scale only", rng, s);

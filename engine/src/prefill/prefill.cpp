@@ -474,6 +474,12 @@ inline bool staged_group_gather() {
     }();
     return on;
 }
+// STRATA_EXPERT_ROWS16=1 (opt-in): the int8 kernels leave the experts' rows in FP16 (two_pass.hpp) for the write that sums them up (hc_write_i8.hpp).  The CPU's rows
+// stay FP32: to halve them would cost the CPU or the card more than their bytes do.
+inline bool expert_rows16() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_EXPERT_ROWS16"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
 // STRATA_CPU_ROWS_SIDE=1 (opt-in, side_upload.hpp): the CPU share's rows are copied up beside the GPU's experts, not after them
 inline bool cpu_rows_side() {
     static const bool on = [] {
@@ -5440,6 +5446,13 @@ void router_i8_say(bool ran, int64_t T) {   // once for each outcome
     if (!ran && T >= Gemm::kBf16I8MinTokens && !said_declined.exchange(true))
         std::fprintf(stderr, "prefill: STRATA_ROUTER_I8=1: a call of %lld tokens could not run on the int8 kernels and took the BF16 product\n", (long long) T);
 }
+void expert_rows16_say(bool used) {   // once for each outcome
+    static std::atomic<bool> said_used{false}, said_declined{false};
+    if (used && !said_used.exchange(true)) std::fprintf(stderr, "prefill: the GPU's expert rows are kept in FP16 (STRATA_EXPERT_ROWS16=1)\n");
+    if (!used && !said_declined.exchange(true))
+        std::fprintf(stderr, "prefill: STRATA_EXPERT_ROWS16=1: a layer's expert rows stay FP32. It needs STRATA_HC_WRITE_I8=1 with all that asks for, "
+                             "STRATA_PF_FUSE_COMBINE_WRITE=1 and the experts on the int8 kernels of one GPU\n");
+}
 void hc_write_i8_say(bool ran, int64_t T) {   // once for each outcome; short chunks are left to BF16 on purpose
     static std::atomic<bool> said_ran{false}, said_declined{false};
     if (ran && !said_ran.exchange(true))
@@ -7237,6 +7250,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                 bool moe_combine_deferred = false;
                 bool moe_combine_dm16 = false;
+                int64_t moe_rows16 = 0;
 #endif
                 if (kva_moe_only && half == 1) {
                     // KVA moe-skip: the attention half wrote its output into R; this layer's MoE half has no consumer
@@ -8788,6 +8802,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                          (int) fused::native_supported(mmq_gt, mmq_dt), (int) fused_l, (long long) T, (long long) stream_all_min(), (long long) m.ring, (int) (m.src != nullptr));
                     }
 #endif
+                    int64_t rows16 = 0;       // STRATA_EXPERT_ROWS16: the rows of Dm below this one hold FP16
                     bool dm16_used = false;   // STRATA_PF_DM16: this layer's down rows are FP16 (fused::dm_f16_used() after the experts)
                     bool fz_staged_l = false;   // P4-SMALL: this staged chunk's groups ran on the fused kernels (GU / H hold their tables and int8 rows)
                     if (m.group_cap > 0 && (fused_l || !use_mmq)) {   // GU / H / Hq are one group's size
@@ -9750,6 +9765,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (i8_l) { ++c.layers_i8; c.ent_i8 += rows_local; }
                             if (i8_few) { ++c.layers_few; c.ent_few += rows_local; }   // (the few-rows route's layers are counted in the int8 ones too)
                         }
+                        // what the last layer writes, and the first before an Engram read, goes to no hyper-connection read, so the write that takes FP16 rows does not run there
+                        if (expert_rows16() && T >= 128 && l + 1 < LE && !(l == 0 && ple_on)) {
+                            if (strata::kernels::kTwoPassBuilt && N % 256 == 0 && i8_l && !peer_now && rows_peer == 0 && hc_write_i8() && hc_dp4a() && pf_fuse_inject_mode() == 1 &&
+                                pf_fuse_combine_write_on())
+                                rows16 = rows_local;
+                            expert_rows16_say(rows16 > 0);
+                        }
                         // the routed experts' input: `mixed`, or (APR) its rotated copy, which the peer / the layer
                         // split's helper also take (one rotation for both cards; `mixed` itself feeds the shared expert)
                         const float* xsrc = m.mixed;
@@ -10616,7 +10638,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                  // "gemm gate/up" 2,753 ms at 2,047 tokens against MMQ's 1,201 ms; MMQ uploads nothing per group).  Same bytes.
                                                                  [&](const void* h, size_t bytes) { return strata::kernels::native_expert_i8_put_record(m.i8_rec, h, bytes, m.cs); },
                                                                  m.i8_rec, m.ids_identity, m.src_dev, m.fr_xq, m.GU, kFF2, m.Dm, N, m.cs, &i8_nr, &i8_ne,
-                                                                 i8_few, m.GU_bytes, two_pass_experts())) {
+                                                                 i8_few, m.GU_bytes, two_pass_experts(), rows16 > 0)) {
                                     std::fprintf(stderr, "prefill: int8 experts: the group's record could not be made (%lld rows, %d experts)\n", (long long) i8_nr, i8_ne);
                                     std::exit(1);   // (flush cannot return an error: as the gather's own failure path, the engine stops)
                                 }
@@ -11288,6 +11310,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
 #endif
                     if (!combine_deferred) {
+                        if (rows16 > 0 && !strata::kernels::expert_rows_convert(m.Dm, rows16, N, false, m.cs)) { err = "prefill: FP16 expert rows could not be made FP32"; return false; }
+                        rows16 = 0;
                         if (peer_now && m.pp->sums && m.pp->f16)
                             moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum16, m.pp->back_at, m.bo, T, m.cs);
                         else if (peer_now && m.pp->sums)
@@ -11334,6 +11358,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                     moe_combine_deferred = combine_deferred;
+                    moe_rows16 = rows16;
                     moe_combine_dm16 = dm16_used;
 #endif
                 }
@@ -11465,7 +11490,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const HcCodes to{reinterpret_cast<int8_t*>(m.xn16), reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(m.xn16) + bytes), wave};
                         const bool combine = half == 1 && moe_combine_deferred;
                         if (f != nullptr && gr_write_norm_rs_inject_i8(m.R, combine ? nullptr : m.bo, m.Dm, m.slot_dev, m.w, m.shared, m.sg, inj_cur, HC, (const float*) wnn->data,
-                                                                       (const uint16_t*) win->data, f + D, EPS, m.grs, to, inj_alt, T, m.cs, r16_live)) {
+                                                                       (const uint16_t*) win->data, f + D, EPS, m.grs, to, inj_alt, T, m.cs, r16_live, combine ? moe_rows16 : 0)) {
                             std::swap(inj_cur, inj_alt);
                             inj_ready = wrote = true;
                             xn_codes = to;
@@ -11473,6 +11498,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     }
                     if (hc_write_i8()) hc_write_i8_say(wrote, T);
+                    if (!wrote && half == 1 && moe_rows16 > 0) {   // the other writes read FP32
+                        if (!strata::kernels::expert_rows_convert(m.Dm, moe_rows16, N, false, m.cs)) { err = "prefill: FP16 expert rows could not be made FP32"; return false; }
+                        moe_rows16 = 0;
+                    }
                     if (wrote) {
                     } else if (r16_live) {
                         const bool want_xnfp8 = xn_fp8_fits && win != nullptr && ldx == D && !m.xn16_lo && !xf16 &&

@@ -57,15 +57,20 @@ size_t native_expert_two_pass_scratch_bytes(const NativeExpertLayout& L, int64_t
 /// every row starts at 16 bytes), blobs aligned to 16 bytes, which the caller sees to, a scratch large enough.  False: not covered, nothing launched.
 bool native_expert_two_pass(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                             const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1, void* scratch, size_t scratch_bytes, float* out,
-                            void* stream);
+                            void* stream, bool out16 = false);
+
+/// Rows of n_embd floats to rows that hold FP16 in their first half (to16), or back; in place.  FP16 is at most its largest finite value; a NaN stays one.
+/// False, with nothing launched: no rows, or an n_embd that is no multiple of 256 or over 8,192.
+bool expert_rows_convert(float* rows, int64_t n_rows, int64_t n_embd, bool to16, void* stream);
 
 #else   // CUDA only: the prompt path that all backends share keeps its other kernels
 inline constexpr bool kTwoPassBuilt = false;
 inline size_t native_expert_two_pass_scratch_bytes(const NativeExpertLayout&, int64_t, int64_t) noexcept { return SIZE_MAX; }
 inline bool native_expert_two_pass(const NativeExpertLayout&, const unsigned long long*, const int32_t*, const int32_t*, const int32_t*, const int32_t*, int64_t, int64_t,
-                                   const void*, void*, size_t, float*, void*) {
+                                   const void*, void*, size_t, float*, void*, bool = false) {
     return false;
 }
+inline bool expert_rows_convert(float*, int64_t, int64_t, bool, void*) { return false; }
 #endif
 
 }  // namespace strata::kernels
